@@ -1,0 +1,153 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! Local, bounded diagnostics. Call sites deliberately log only operation
+//! names, tab IDs, error classes, and code locations, never page content.
+
+use std::{
+    fmt,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+static LOG: OnceLock<Log> = OnceLock::new();
+const LIMIT: u64 = 768 * 1024;
+
+struct Log {
+    path: PathBuf,
+    kind: &'static str,
+}
+
+fn log_directory() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Lumo").join("logs"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join("Library/Logs/Lumo"))
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|dir| PathBuf::from(dir).join(".local/state")))
+            .map(|dir| dir.join("Lumo").join("logs"))
+    }
+}
+
+pub fn path() -> Option<&'static Path> {
+    LOG.get().map(|log| log.path.as_path())
+}
+
+pub fn init(content_process: bool) {
+    if let Some(directory) = log_directory()
+        && fs::create_dir_all(&directory).is_ok()
+    {
+        let path = directory.join("lumo.log");
+        if !content_process && fs::metadata(&path).is_ok_and(|meta| meta.len() >= LIMIT) {
+            let old = directory.join("lumo.previous.log");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(&path, old);
+        }
+        let _ = LOG.set(Log {
+            path,
+            kind: if content_process {
+                "content"
+            } else {
+                "browser"
+            },
+        });
+    }
+
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(location) = info.location() {
+            // A panic payload may contain a URL or page text. Keep the source
+            // location, not the payload, in the shareable local log.
+            let file = location
+                .file()
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("unknown");
+            record(
+                "panic",
+                format_args!("{file}:{}:{}", location.line(), location.column()),
+            );
+        } else {
+            record("panic", format_args!("source_location=unknown"));
+        }
+        if std::env::var_os("LUMO_BACKTRACE").is_some() {
+            record(
+                "backtrace",
+                format_args!("{}", std::backtrace::Backtrace::force_capture()),
+            );
+        }
+        previous(info);
+    }));
+
+    record(
+        "process_start",
+        format_args!("version={}", env!("CARGO_PKG_VERSION")),
+    );
+}
+
+pub fn record(event: &str, detail: fmt::Arguments<'_>) {
+    let Some(log) = LOG.get() else { return };
+    // Keep room for a final panic even if a long browsing session hits the cap.
+    let cap = if event == "panic" || event == "backtrace" {
+        LIMIT * 2
+    } else {
+        LIMIT
+    };
+    if fs::metadata(&log.path).is_ok_and(|meta| meta.len() >= cap) {
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let detail: String = detail
+        .to_string()
+        .chars()
+        .take(4_000)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = format!(
+        "{}.{:03} pid={} {} {event} {detail}\n",
+        now.as_secs(),
+        now.subsec_millis(),
+        std::process::id(),
+        log.kind
+    );
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log.path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+pub fn startup_failed(message: &str) {
+    record("startup_failed", format_args!("{message}"));
+    eprintln!("Lumo: {message}");
+    #[cfg(windows)]
+    if std::env::var_os("LUMO_NO_STARTUP_DIALOG").is_none() {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(
+                window: *mut c_void,
+                text: *const u16,
+                caption: *const u16,
+                options: u32,
+            ) -> i32;
+        }
+        let details = if let Some(path) = path() {
+            format!("{message}\n\nLog: {}", path.display())
+        } else {
+            message.to_owned()
+        };
+        let text: Vec<_> = details.encode_utf16().chain([0]).collect();
+        let caption: Vec<_> = "Lumo".encode_utf16().chain([0]).collect();
+        // MessageBoxW copies display text from the valid, NUL-terminated buffers above.
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10);
+        }
+    }
+}

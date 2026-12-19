@@ -1,0 +1,7 @@
+/target
+.DS_Store
+/dist/
+*.exe
+*.pdb
+.env
+.env.*
