@@ -1,0 +1,793 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+use std::{fs, path::PathBuf, time::Duration};
+
+use gpui::{
+    Animation, AnimationExt, Context, Div, Entity, FontStyle, FontWeight, HighlightStyle,
+    StrikethroughStyle, StyledText, Window, div, prelude::*, px, rgb,
+};
+use serde_json::json;
+use servo::{EventLoopWaker, JSValue, LoadStatus, WebViewId};
+use url::Url;
+
+use crate::{
+    Preview,
+    assistant_client::{AssistantSettings, ask, validate_settings},
+    assistant_markdown::{Block, BlockKind, parse_markdown},
+    navigation::{AddressBar, demo_url},
+};
+
+// Only a bounded excerpt of displayed body text. No values from inputs,
+// storage, cookies, subframes, or user-provided JavaScript.
+const PANEL_PAD: f32 = 12.;
+const COMPOSER_HEIGHT: f32 = 42.;
+const PAGE_EXCERPT: &str = include_str!("page_excerpt.js");
+
+#[derive(Clone, PartialEq, Eq)]
+struct PageScope {
+    id: WebViewId,
+    url: Url,
+    revision: u64,
+}
+
+struct Turn {
+    question: String,
+    answer: String,
+    markdown: Vec<Block>,
+}
+
+pub(super) struct Assistant {
+    settings: AssistantSettings,
+    composer: Entity<AddressBar>,
+    endpoint: Entity<AddressBar>,
+    model: Entity<AddressBar>,
+    key: Entity<AddressBar>,
+    editing: bool,
+    scope: Option<PageScope>,
+    turns: Vec<Turn>,
+    history_scroll: gpui::ScrollHandle,
+    pending: bool,
+    generation: u64,
+    opening: u64,
+    error: Option<String>,
+}
+
+fn settings_path() -> Option<PathBuf> {
+    let base = if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }?;
+    Some(base.join("FastBrowser").join("assistant.json"))
+}
+
+fn load_settings() -> AssistantSettings {
+    let mut settings = AssistantSettings::default();
+    if let Some(value) = settings_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .filter(|text| text.len() <= 8192)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    {
+        if let Some(base_url) = value["base_url"].as_str() {
+            settings.base_url = base_url.into();
+        }
+        if let Some(model) = value["model"].as_str() {
+            settings.model = model.into();
+        }
+    }
+    if validate_settings(&settings).is_err() {
+        return AssistantSettings::default();
+    }
+    settings
+}
+
+fn persist_settings(settings: &AssistantSettings) -> Result<(), String> {
+    let path = settings_path().ok_or("Папка настроек недоступна.")?;
+    let payload = json!({"base_url": settings.base_url, "model": settings.model});
+    fs::create_dir_all(path.parent().ok_or("Папка настроек недоступна.")?)
+        .and_then(|_| fs::write(path, payload.to_string()))
+        .map_err(|_| "Не удалось сохранить адрес и модель.".into())
+}
+
+impl Assistant {
+    pub(super) fn settings_for_selection(&self) -> AssistantSettings {
+        self.settings.clone()
+    }
+
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Preview>) -> Self {
+        let settings = load_settings();
+        let weak = cx.entity().downgrade();
+        let composer = cx.new(|cx| {
+            AddressBar::field(
+                "",
+                "Спросить об этой странице…",
+                cx.focus_handle(),
+                move |question, window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.ask_about_page(question, window, cx));
+                },
+                window,
+                cx,
+            )
+            .with_metrics(px(COMPOSER_HEIGHT), px(PANEL_PAD))
+        });
+        let mut create_field = |text: &str, placeholder, secret| {
+            cx.new(|cx| {
+                let mut field = AddressBar::field(
+                    text,
+                    placeholder,
+                    cx.focus_handle(),
+                    |_, _, _| {},
+                    window,
+                    cx,
+                );
+                if secret {
+                    field.mask();
+                }
+                field
+            })
+        };
+        let endpoint = create_field(&settings.base_url, "http://127.0.0.1:1234", false);
+        let model = create_field(&settings.model, "Идентификатор модели", false);
+        let key = create_field("", "Необязательно, только на этот сеанс", true);
+        Self {
+            settings,
+            composer,
+            endpoint,
+            model,
+            key,
+            editing: false,
+            scope: None,
+            turns: Vec::new(),
+            history_scroll: gpui::ScrollHandle::new(),
+            pending: false,
+            generation: 0,
+            opening: 0,
+            error: None,
+        }
+    }
+
+    fn reset_conversation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.turns.clear();
+        self.error = None;
+    }
+}
+
+impl Preview {
+    pub(super) fn toggle_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.assistant_open = !self.assistant_open;
+        if self.assistant_open {
+            self.assistant.opening = self.assistant.opening.wrapping_add(1);
+            self.sync_assistant_page(cx);
+            let field = if self.assistant.editing {
+                &self.assistant.endpoint
+            } else {
+                &self.assistant.composer
+            };
+            field.update(cx, |field, cx| field.focus(window, cx));
+        } else {
+            window.focus(&self.focus);
+            self.page.set_focused(true);
+            self.wakes.wake();
+        }
+        cx.notify();
+    }
+
+    fn page_scope(&self) -> Option<PageScope> {
+        let url = self.page.url()?;
+        if !matches!(url.scheme(), "http" | "https") && url != demo_url() {
+            return None;
+        }
+        Some(PageScope {
+            id: self.page.id(),
+            url,
+            revision: self.events.document_revision(self.page.id()),
+        })
+    }
+
+    pub(super) fn sync_assistant_page(&mut self, cx: &mut Context<Self>) {
+        let scope = self.page_scope();
+        if self.assistant.scope != scope {
+            self.assistant.scope = scope;
+            self.assistant.reset_conversation();
+            self.assistant
+                .composer
+                .update(cx, |field, cx| field.clear(cx));
+            cx.notify();
+        }
+    }
+
+    fn ask_about_page(&mut self, question: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.assistant_open || self.assistant.pending || self.assistant.editing {
+            return;
+        }
+        let question = question.trim();
+        if question.is_empty() {
+            return;
+        }
+        self.sync_assistant_page(cx);
+        let Some(scope) = self.assistant.scope.clone() else {
+            self.assistant.error = Some("Откройте веб-страницу, о которой хотите спросить.".into());
+            cx.notify();
+            return;
+        };
+        if self.page.load_status() != LoadStatus::Complete || self.page_crashed() {
+            self.assistant.error = Some("Дождитесь загрузки страницы или обновите вкладку.".into());
+            cx.notify();
+            return;
+        }
+        if question.chars().take(2001).count() > 2000 {
+            self.assistant.error = Some("Сократите вопрос до 2000 символов.".into());
+            cx.notify();
+            return;
+        }
+
+        let question = question.to_owned();
+        let settings = self.assistant.settings.clone();
+        let history: Vec<_> = self
+            .assistant
+            .turns
+            .iter()
+            .map(|turn| (turn.question.clone(), turn.answer.clone()))
+            .collect();
+        let generation = self.assistant.generation;
+        let title = self.page.page_title().unwrap_or_default();
+        // The model needs the source site, not URL credentials, paths, query
+        // strings, fragments, or an entire demo data URL.
+        let site = if scope.url.scheme() == "data" {
+            "Встроенная демо-страница".into()
+        } else {
+            scope.url.origin().ascii_serialization()
+        };
+
+        let (send, receive) = async_channel::bounded(1);
+        self.page.evaluate_javascript(PAGE_EXCERPT, move |result| {
+            let _ = send.try_send(match result {
+                Ok(JSValue::String(text)) if !text.trim().is_empty() => Ok(text),
+                _ => Err("Не удалось получить видимый текст этой страницы.".to_owned()),
+            });
+        });
+        self.wakes.wake();
+        self.assistant.pending = true;
+        self.assistant.history_scroll.scroll_to_bottom();
+        self.assistant.error = None;
+        cx.notify();
+
+        let weak = cx.entity().downgrade();
+        let executor = cx.background_executor().clone();
+        window
+            .spawn(cx, async move |cx| {
+                let extracted = futures_lite::future::race(
+                    async {
+                        receive
+                            .recv()
+                            .await
+                            .unwrap_or_else(|_| Err("Не удалось прочитать страницу.".into()))
+                    },
+                    async {
+                        executor.timer(Duration::from_secs(8)).await;
+                        Err("Страница не ответила на запрос текста.".into())
+                    },
+                )
+                .await;
+
+                let current = cx
+                    .update(|_, cx| {
+                        weak.update(cx, |view, _| {
+                            view.assistant.generation == generation
+                                && view.page_scope().as_ref() == Some(&scope)
+                        })
+                    })
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(false);
+
+                let reply = if !current {
+                    Err("Страница сменилась.".into())
+                } else if let Ok(text) = extracted {
+                    let q = question.clone();
+                    let (tx, rx) = async_channel::bounded(1);
+                    match std::thread::Builder::new()
+                        .name("local-assistant".into())
+                        .spawn(move || {
+                            let result = ask(&settings, &title, &site, &text, &history, &q);
+                            let _ = tx.try_send(result);
+                        }) {
+                        Ok(_) => rx.recv().await.unwrap_or_else(|_| {
+                            Err("Локальный помощник не завершил запрос.".into())
+                        }),
+                        Err(_) => Err("Не удалось отправить запрос ассистенту.".into()),
+                    }
+                } else {
+                    extracted
+                };
+
+                let _ = cx.update(|_, cx| {
+                    weak.update(cx, |view, cx| {
+                        view.assistant.pending = false;
+                        if view.assistant.generation == generation
+                            && view.page_scope().as_ref() == Some(&scope)
+                        {
+                            match reply {
+                                Ok(answer) => {
+                                    if view.assistant.composer.read(cx).text().trim() == question {
+                                        view.assistant
+                                            .composer
+                                            .update(cx, |field, cx| field.clear(cx));
+                                    }
+                                    let markdown = parse_markdown(&answer);
+                                    view.assistant.turns.push(Turn {
+                                        question,
+                                        answer,
+                                        markdown,
+                                    });
+                                    view.assistant.history_scroll.scroll_to_bottom();
+                                    if view.assistant.turns.len() > 6 {
+                                        view.assistant.turns.remove(0);
+                                    }
+                                }
+                                Err(error) => view.assistant.error = Some(error),
+                            }
+                        }
+                        cx.notify();
+                    })
+                });
+            })
+            .detach();
+    }
+
+    fn open_assistant_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.assistant;
+        state.editing = true;
+        state.error = None;
+        state.endpoint.update(cx, |field, cx| {
+            field.replace_field(&state.settings.base_url, cx)
+        });
+        state.model.update(cx, |field, cx| {
+            field.replace_field(&state.settings.model, cx)
+        });
+        state.key.update(cx, |field, cx| {
+            field.replace_field(&state.settings.api_key, cx)
+        });
+        state
+            .endpoint
+            .update(cx, |field, cx| field.focus(window, cx));
+        cx.notify();
+    }
+
+    fn leave_assistant_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.assistant.editing = false;
+        self.assistant.error = None;
+        self.assistant.key.update(cx, |field, cx| field.clear(cx));
+        self.assistant
+            .composer
+            .update(cx, |field, cx| field.focus(window, cx));
+        cx.notify();
+    }
+
+    fn apply_assistant_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.assistant;
+        let requested = AssistantSettings {
+            base_url: state.endpoint.read(cx).text().trim().into(),
+            model: state.model.read(cx).text().trim().into(),
+            api_key: state.key.read(cx).text().trim().into(),
+        };
+        match validate_settings(&requested).and_then(|_| persist_settings(&requested)) {
+            Ok(()) => {
+                state.settings = requested;
+                state.reset_conversation();
+                self.leave_assistant_settings(window, cx);
+            }
+            Err(error) => state.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn assistant_pending(&self) -> bool {
+        self.assistant.pending
+    }
+
+    pub(super) fn assistant_panel(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.assistant;
+        let model = state.settings.model.clone();
+        let model_hint = model.clone();
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(32.))
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(crate::chrome::ink())
+                    .text_size(px(15.))
+                    .child("Ассистент"),
+            )
+            .child(
+                div()
+                    .id("assistant-model-pill")
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded_full()
+                    .bg(rgb(0x2b2e2e))
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(rgb(0xc3c9c9))
+                    .text_size(px(11.))
+                    .child(model)
+                    .tooltip(move |_, cx| {
+                        let text = model_hint.clone();
+                        cx.new(|_| HeaderHint(text)).into()
+                    }),
+            )
+            .child(
+                header_icon(
+                    "assistant-settings",
+                    "settings",
+                    if state.editing {
+                        "Вернуться в чат"
+                    } else {
+                        "Настройки"
+                    },
+                )
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if view.assistant.editing {
+                        view.leave_assistant_settings(window, cx);
+                    } else {
+                        view.open_assistant_settings(window, cx);
+                    }
+                })),
+            )
+            .child(
+                header_icon("assistant-close", "close", "Закрыть")
+                    .on_click(cx.listener(|view, _, window, cx| view.toggle_assistant(window, cx))),
+            );
+
+        let error = state.error.as_ref().map(|error| {
+            div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(0x3e2926))
+                .text_color(rgb(0xffc9bc))
+                .child(error.clone())
+        });
+
+        let content = if state.editing {
+            div()
+                .id("assistant-settings-content")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .gap_3()
+                .child(setting("Адрес сервера", state.endpoint.clone()))
+                .child(setting("Модель", state.model.clone()))
+                .child(setting("API-ключ", state.key.clone()))
+                .child(
+                    div()
+                        .text_color(crate::chrome::muted())
+                        .child("Ключ хранится до закрытия браузера."),
+                )
+                .children(error)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button("assistant-save", "Сохранить", true).on_click(cx.listener(
+                                |view, _, window, cx| view.apply_assistant_settings(window, cx),
+                            )),
+                        )
+                        .child(
+                            button("assistant-cancel", "Отмена", false).on_click(cx.listener(
+                                |view, _, window, cx| view.leave_assistant_settings(window, cx),
+                            )),
+                        )
+                        .when(!state.turns.is_empty(), |row| {
+                            row.child(button("assistant-reset", "Очистить чат", false).on_click(
+                                cx.listener(|view, _, _, cx| {
+                                    view.assistant.reset_conversation();
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                )
+                .into_any_element()
+        } else {
+            let send_enabled = !state.pending && state.scope.is_some();
+            let send = button("assistant-send", "Спросить", send_enabled)
+                .h(px(COMPOSER_HEIGHT))
+                .px(px(PANEL_PAD))
+                .when(send_enabled, |button| {
+                    button.on_click(cx.listener(|view, _, window, cx| {
+                        let question = view.assistant.composer.read(cx).text().to_owned();
+                        view.ask_about_page(&question, window, cx);
+                    }))
+                })
+                .when(!send_enabled, |button| {
+                    button
+                        .cursor(gpui::CursorStyle::OperationNotAllowed)
+                        .text_color(crate::chrome::muted())
+                });
+
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .id("assistant-turns")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&state.history_scroll)
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .when(state.turns.is_empty() && !state.pending, |el| {
+                            el.child(
+                                div()
+                                    .pt_1()
+                                    .text_color(crate::chrome::muted())
+                                    .child("Спросите о содержании страницы."),
+                            )
+                        })
+                        .children(state.turns.iter().map(|turn| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .pb_3()
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(0x2c3030))
+                                        .child(turn.question.clone()),
+                                )
+                                .child(render_reply(&turn.markdown))
+                        }))
+                        .when(state.pending, |el| {
+                            el.child(
+                                div()
+                                    .p_2()
+                                    .text_color(crate::chrome::accent())
+                                    .child("Готовлю ответ…"),
+                            )
+                        })
+                        .children(error),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(state.composer.clone())
+                        .child(send),
+                )
+                .into_any_element()
+        };
+
+        // Reserve the sidebar width once. Animating its contents does not
+        // resize Servo on every frame.
+        let inner = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap(px(10.))
+            .p(px(PANEL_PAD))
+            .bg(crate::chrome::panel_bg())
+            .text_color(rgb(0xe0e4e4))
+            .text_size(px(13.))
+            .border_l_1()
+            .border_color(crate::chrome::border())
+            .child(header)
+            .child(content);
+        div()
+            .relative()
+            .flex_none()
+            .min_h_0()
+            .h_full()
+            .w(px(330.))
+            .max_w(gpui::relative(0.48))
+            .overflow_hidden()
+            .child(if sidebar_motion_enabled() {
+                inner
+                    .with_animation(
+                        ("assistant-opening", state.opening as usize),
+                        Animation::new(Duration::from_millis(205)).with_easing(sidebar_ease),
+                        |panel, t| panel.left(px(24. * (1. - t))).opacity(0.30 + 0.70 * t),
+                    )
+                    .into_any_element()
+            } else {
+                inner.into_any_element()
+            })
+    }
+}
+
+fn sidebar_ease(t: f32) -> f32 {
+    1. - (1. - t).powi(3)
+}
+
+#[cfg(windows)]
+fn sidebar_motion_enabled() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, parameter: u32, out: *mut c_void, flags: u32) -> i32;
+    }
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    let mut value: i32 = 1;
+    // This action writes a Win32 BOOL to the provided pointer.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut value as *mut i32).cast(),
+            0,
+        );
+    }
+    value != 0
+}
+
+#[cfg(not(windows))]
+fn sidebar_motion_enabled() -> bool {
+    true
+}
+
+struct HeaderHint(String);
+impl Render for HeaderHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded_md()
+            .bg(rgb(0x272929))
+            .border_1()
+            .border_color(crate::chrome::border())
+            .font_family("Arimo")
+            .text_size(px(11.))
+            .text_color(crate::chrome::ink())
+            .child(self.0.clone())
+    }
+}
+
+fn header_icon(id: &'static str, icon: &'static str, hint: &'static str) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(28.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(rgb(0x2b2e2e))
+        .cursor_pointer()
+        .hover(|el| el.bg(rgb(0x383c3c)))
+        .child(crate::icons::icon(icon, px(16.), crate::chrome::ink()))
+        .tooltip(move |_, cx| cx.new(|_| HeaderHint(hint.to_owned())).into())
+}
+
+fn setting(label: &'static str, field: Entity<AddressBar>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_color(rgb(0xbec4c4)).child(label))
+        .child(div().flex().min_w_0().child(field))
+}
+
+fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(27.))
+        .px_2()
+        .rounded_md()
+        .cursor_pointer()
+        .bg(rgb(if primary { 0x7cdbdd } else { 0x2b2e2e }))
+        .text_color(rgb(if primary { 0x142222 } else { 0xe2e6e6 }))
+        .text_size(px(11.))
+        .hover(move |style| style.bg(rgb(if primary { 0x9fe6e8 } else { 0x383c3c })))
+        .child(label)
+}
+
+/// All assistant output is native text/shapes, never executable page content.
+pub(super) fn render_reply(blocks: &[Block]) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .px_2()
+        .py_1()
+        .min_w_0()
+        .w_full()
+        .children(blocks.iter().map(|block| {
+            if matches!(block.kind, BlockKind::Rule) {
+                return div().h(px(1.)).w_full().bg(crate::chrome::border());
+            }
+            let text = StyledText::new(block.text.clone()).with_highlights(block.spans.iter().map(
+                |(range, style)| {
+                    let mut highlight = HighlightStyle::default();
+                    if style.bold {
+                        highlight.font_weight = Some(FontWeight::BOLD);
+                    }
+                    if style.italic {
+                        highlight.font_style = Some(FontStyle::Italic);
+                    }
+                    if style.code {
+                        highlight.color = Some(rgb(0xa6e1e2).into());
+                        highlight.background_color = Some(rgb(0x2e3737).into());
+                    }
+                    if style.strike {
+                        highlight.strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: None,
+                        });
+                    }
+                    (range.clone(), highlight)
+                },
+            ));
+            let content = div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(crate::chrome::ink())
+                .child(text);
+            match &block.kind {
+                BlockKind::Heading(level) => {
+                    let n = *level as u8;
+                    content
+                        .text_size(px(if n <= 2 { 16. } else { 14. }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                }
+                BlockKind::Item { depth, marker } => div()
+                    .flex()
+                    .items_start()
+                    .gap(px(5.))
+                    .min_w_0()
+                    .pl(px((depth.saturating_sub(1).min(6) * 12) as f32))
+                    .child(
+                        div()
+                            .min_w(px(14.))
+                            .flex_none()
+                            .text_color(crate::chrome::muted())
+                            .child(marker.clone().unwrap_or_default()),
+                    )
+                    .child(content),
+                BlockKind::Quote => content
+                    .pl_2()
+                    .border_l_1()
+                    .border_color(crate::chrome::border()),
+                BlockKind::Code => content
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x262929))
+                    .font_family("Consolas")
+                    .text_size(px(12.)),
+                _ => content,
+            }
+        }))
+}
