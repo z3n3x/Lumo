@@ -4,15 +4,8 @@
   if (!hit || hit.isContentEditable || hit.closest("input, textarea, select, iframe, frame")) return "";
   const selection = document.getSelection();
   if (!selection || selection.isCollapsed) return "";
-  for (let i = 0; i < Math.min(selection.rangeCount, 8); i++) {
-    const range = selection.getRangeAt(i);
-    const rects = range.getClientRects();
-    for (let j = 0; j < rects.length; j++) {
-      const rect = rects.item(j);
-      if (!rect) continue;
-      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom)
-        return String(selection).slice(0, 12000);
-    }
-  }
-  return "";
+  // The native context menu already checked the exact DOM offset. Reject
+  // stale selections if the page changed before this script ran.
+  if (!selection.rangeCount || !selection.getRangeAt(0).intersectsNode(hit)) return "";
+  return String(selection).slice(0, 12000);
 }

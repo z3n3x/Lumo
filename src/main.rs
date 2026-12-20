@@ -14,11 +14,14 @@ mod assistant_markdown;
 mod chrome;
 mod controls;
 mod diagnostics;
+#[cfg(all(windows, not(feature = "windows-angle")))]
+mod driver;
 #[cfg(target_os = "macos")]
 mod gpu_surface;
 #[cfg(any(windows, test))]
 mod gpu_usage;
 mod icons;
+mod language;
 mod navigation;
 mod page_text;
 #[cfg(target_os = "windows")]
@@ -26,6 +29,7 @@ mod resource_panel;
 #[cfg(any(windows, test))]
 mod resource_usage;
 mod selection_menu;
+mod settings_menu;
 mod tab_events;
 
 use std::{
@@ -152,6 +156,7 @@ impl WebViewDelegate for PageEvents {
         tabs.load_changed.insert(id);
         if matches!(status, LoadStatus::Complete) {
             tabs.completed.insert(id);
+            navigation::localize_home(&page);
         } else {
             tabs.completed.remove(&id);
             self.bump_document(id);
@@ -205,6 +210,7 @@ struct Preview {
     /// Every tab; `page` is always `tabs[active].page`.
     tabs: Vec<Tab>,
     active: usize,
+    menu: settings_menu::SettingsMenu,
     assistant_open: bool,
     assistant: assistant::Assistant,
     tab_scroll: gpui::ScrollHandle,
@@ -232,7 +238,14 @@ impl Preview {
     fn new(url: Url, frames: Frames, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (send, recv) = async_channel::bounded(1);
         let wakes = BrowserWake(send);
-        let servo = ServoBuilder::default()
+        let builder = ServoBuilder::default();
+        #[cfg(all(windows, not(feature = "windows-angle")))]
+        let builder = {
+            let mut prefs = servo::Preferences::default();
+            driver::configure(&mut prefs);
+            builder.preferences(prefs)
+        };
+        let servo = builder
             .opts(servo::Opts {
                 multiprocess: true,
                 hard_fail: false,
@@ -323,6 +336,7 @@ impl Preview {
             composition: None,
             tabs: vec![Tab::new(page.clone())],
             active: 0,
+            menu: Default::default(),
             assistant_open: false,
             assistant: assistant::Assistant::new(window, cx),
             tab_scroll: gpui::ScrollHandle::new(),
@@ -686,6 +700,10 @@ impl Preview {
                 self.switcher = Some(to);
                 cx.notify();
             }
+            "escape" if self.menu.open => {
+                self.menu.open = false;
+                cx.notify();
+            }
             "escape" if self.switcher.is_some() => {
                 self.switcher = None;
                 cx.notify();
@@ -911,7 +929,7 @@ impl Frames {
             }
         }
         let surface = SoftwareRenderingContext::new(PhysicalSize::new(1, 1))
-            .map_err(|error| format!("The Servo graphics backend could not start: {error:?}. Check graphics support or update the graphics driver."))?;
+            .map_err(|error| format!("{} {error:?}",language::translate("Не удалось запустить графическую подсистему Servo. Проверьте поддержку графики или обновите драйвер.")))?;
         diagnostics::record(
             "renderer_ready",
             format_args!(
@@ -1033,9 +1051,9 @@ impl Render for Preview {
                         .w_full()
                         .bg(rgb(0x403031))
                         .p_3()
-                        .child(
+                        .child(crate::language::translate(
                             "Страница закрылась с ошибкой. Обновите её или введите другой адрес.",
-                        ),
+                        )),
                 )
             })
             .when(!has_frame && !self.page_crashed(), |view| {
@@ -1043,7 +1061,7 @@ impl Render for Preview {
                     div()
                         .p_4()
                         .text_color(chrome::muted())
-                        .child("Запуск Servo…"),
+                        .child(crate::language::translate("Запуск Servo…")),
                 )
             })
             .when(
@@ -1146,7 +1164,7 @@ impl Render for Preview {
                 );
         }
         let (tabs, toolbar) = self.browser_chrome(cx);
-        let assistant = self.assistant_open.then(|| self.assistant_panel(cx));
+        let assistant = self.animated_assistant(window, cx);
         let overlays = self.overlays(window, cx);
         let selection_assistant = self.selection_assistant_overlay(window, cx);
         let switcher = self.switcher.map(|selected| self.switcher(selected, cx));
@@ -1191,6 +1209,7 @@ impl Render for Preview {
                     .child(toolbar)
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_1()
                             .min_h_0()
@@ -1201,6 +1220,27 @@ impl Render for Preview {
             .children(selection_assistant)
             .children(overlays)
             .children(switcher)
+            .when(self.menu.open, |root| {
+                let mut backdrop = div()
+                    .id("settings-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude();
+                for button in [gpui::MouseButton::Left, gpui::MouseButton::Right] {
+                    backdrop = backdrop.on_mouse_down(
+                        button,
+                        cx.listener(|this, _, _, cx| {
+                            this.menu.open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
+                }
+                root.child(backdrop)
+                    .child(self.settings_overlay(window, cx))
+            })
     }
 }
 
@@ -1209,6 +1249,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = args.next();
     let content_process = address.as_deref() == Some("--content-process");
     diagnostics::init(content_process);
+    if !content_process {
+        language::init();
+    }
     #[cfg(all(windows, feature = "windows-angle"))]
     if !content_process {
         let executable = std::env::current_exe()?;
@@ -1217,9 +1260,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .any(|name| !directory.join(name).is_file())
         {
-            diagnostics::startup_failed(
-                "This ANGLE test build requires libEGL.dll and libGLESv2.dll next to Lumo.exe.",
-            );
+            diagnostics::startup_failed(language::translate(
+                "Для сборки ANGLE нужны libEGL.dll и libGLESv2.dll рядом с Lumo.exe.",
+            ));
             return Ok(());
         }
     }
@@ -1235,6 +1278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             log::error!("{info}");
             report(info);
         }));
+        #[cfg(windows)]
+        resource_usage::watch_browser_exit();
         servo::run_content_process(token);
         return Ok(());
     }

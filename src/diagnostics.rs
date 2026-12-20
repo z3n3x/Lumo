@@ -139,7 +139,11 @@ pub fn startup_failed(message: &str) {
             ) -> i32;
         }
         let details = if let Some(path) = path() {
-            format!("{message}\n\nLog: {}", path.display())
+            format!(
+                "{message}\n\n{}: {}",
+                crate::language::translate("Журнал"),
+                path.display()
+            )
         } else {
             message.to_owned()
         };
@@ -149,5 +153,82 @@ pub fn startup_failed(message: &str) {
         unsafe {
             MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10);
         }
+    }
+}
+
+fn log_files() -> std::io::Result<[PathBuf; 2]> {
+    let current = path().ok_or_else(|| std::io::Error::other("Logs unavailable"))?;
+    Ok([
+        current.to_owned(),
+        current.with_file_name("lumo.previous.log"),
+    ])
+}
+
+pub fn log_bytes() -> std::io::Result<u64> {
+    total_bytes(log_files()?)
+}
+
+fn total_bytes(files: [PathBuf; 2]) -> std::io::Result<u64> {
+    files
+        .into_iter()
+        .try_fold(0, |total, file| match fs::metadata(file) {
+            Ok(info) => Ok(total + info.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(total),
+            Err(e) => Err(e),
+        })
+}
+
+pub fn clear_logs() -> std::io::Result<()> {
+    truncate_logs(log_files()?)
+}
+
+fn truncate_logs(files: [PathBuf; 2]) -> std::io::Result<()> {
+    for file in files {
+        match OpenOptions::new().write(true).truncate(true).open(file) {
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_only_known_logs_and_allow_further_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumo-logs-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let files = [dir.join("lumo.log"), dir.join("lumo.previous.log")];
+        assert_eq!(total_bytes(files.clone()).unwrap(), 0);
+        fs::write(&files[0], "current").unwrap();
+        fs::write(&files[1], "old").unwrap();
+        let other = dir.join("other.log");
+        fs::write(&other, "keep").unwrap();
+        assert_eq!(total_bytes(files.clone()).unwrap(), 10);
+        truncate_logs(files.clone()).unwrap();
+        assert_eq!(total_bytes(files.clone()).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        OpenOptions::new()
+            .append(true)
+            .open(&files[0])
+            .unwrap()
+            .write_all(b"new")
+            .unwrap();
+        assert_eq!(total_bytes(files.clone()).unwrap(), 3);
+        for file in files {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_file(other).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

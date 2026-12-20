@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::language::translate as tr;
 use std::{rc::Rc, time::Duration};
 
 use gpui::{Context, Entity, IntoElement, Pixels, Point, Window, div, point, prelude::*, px, rgb};
@@ -50,7 +51,7 @@ enum Answer {
     Ready(Vec<Block>),
 }
 
-fn popup_at(
+pub(super) fn popup_at(
     anchor: Point<Pixels>,
     window: &Window,
     width: Pixels,
@@ -75,6 +76,19 @@ fn popup_at(
 }
 
 impl Preview {
+    pub(super) fn selection_pending(&self) -> bool {
+        self.selection_assistant
+            .as_ref()
+            .is_some_and(|s| matches!(s.status, Answer::Working))
+    }
+
+    // Servo 0.8 passes point_in_frame (CSS pixels) through a DeviceIntRect.
+    // GPUI layout and elementFromPoint both expect logical coordinates.
+    pub(super) fn menu_anchor(&self, menu: &ContextMenu) -> Point<Pixels> {
+        let p = menu.position().min;
+        self.bounds.origin + point(px(p.x as f32), px(p.y as f32))
+    }
+
     pub(super) fn show_context_selection(
         &mut self,
         menu: ContextMenu,
@@ -113,8 +127,8 @@ impl Preview {
         let js = format!(
             "({})({}, {})",
             include_str!("selected_text.js"),
-            position.min.x as f32 / self.scale,
-            position.min.y as f32 / self.scale
+            position.min.x,
+            position.min.y
         );
         let (tx, rx) = async_channel::bounded(1);
         self.page.evaluate_javascript(js, move |value| {
@@ -173,13 +187,12 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = px(226.);
-        let at = popup_at(
-            self.device_rect(menu.position()).origin,
-            window,
-            width,
-            px(110.),
-        );
-        let items = ["Скопировать", "Спросить ассистента", "Поиск в DuckDuckGo"];
+        let at = popup_at(self.menu_anchor(menu), window, width, px(110.));
+        let items = [
+            tr("Скопировать"),
+            tr("Спросить ассистента"),
+            tr("Поиск в DuckDuckGo"),
+        ];
         div()
             .id("selection-context-menu")
             .absolute()
@@ -228,7 +241,7 @@ impl Preview {
                         match index {
                             0 => menu.select(ContextMenuAction::Copy),
                             1 => {
-                                let anchor = this.device_rect(menu.position()).origin;
+                                let anchor = this.menu_anchor(&menu);
                                 menu.dismiss();
                                 this.open_selection_assistant(text, anchor, window, cx);
                             }
@@ -327,7 +340,7 @@ impl Preview {
                 let _ = tx.try_send(ask(&settings, &title, &url, &text, &[], &question));
             });
         if thread.is_err() {
-            state.status = Answer::Error("Не удалось запустить локальный запрос.".into());
+            state.status = Answer::Error(tr("Не удалось запустить локальный запрос.").into());
             cx.notify();
             return;
         }
@@ -336,7 +349,7 @@ impl Preview {
             let answer = rx
                 .recv()
                 .await
-                .unwrap_or_else(|_| Err("Нет ответа от сервера.".into()));
+                .unwrap_or_else(|_| Err(tr("Нет ответа от сервера.").into()));
             let _ = entity.update(cx, |view, cx| {
                 view.invalidate_selection_assistant(cx);
                 if let Some(state) = &mut view.selection_assistant
@@ -374,7 +387,11 @@ impl Preview {
             .join(" ");
         let status = match &state.status {
             Answer::Idle => None,
-            Answer::Working => Some(div().text_color(chrome::muted()).child("Готовлю ответ…")),
+            Answer::Working => Some(
+                div()
+                    .text_color(chrome::muted())
+                    .child(tr("Готовлю ответ…")),
+            ),
             Answer::Error(message) => Some(div().text_color(rgb(0xe9a49b)).child(message.clone())),
             Answer::Ready(blocks) => Some(render_reply(blocks)),
         };
@@ -406,7 +423,7 @@ impl Preview {
                         .child(
                             div()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("Ассистент"),
+                                .child(tr("Ассистент")),
                         )
                         .child(
                             div()
@@ -460,7 +477,7 @@ impl Preview {
                                 .py_1()
                                 .rounded_md()
                                 .bg(rgb(0x323838))
-                                .child("Спросить")
+                                .child(tr("Спросить"))
                                 .when(!pending, |button| {
                                     button
                                         .cursor_pointer()

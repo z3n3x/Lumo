@@ -11,6 +11,7 @@
 //! registering global key bindings, scrolls long text to keep the caret in
 //! view, and shows only the host while unfocused when used as an address bar.
 
+use crate::language::translate as tr;
 use std::ops::Range;
 
 use gpui::{
@@ -29,6 +30,20 @@ pub fn demo_url() -> Url {
 
 pub fn home_url() -> Url {
     internal_page(include_bytes!("start.html"))
+}
+
+pub fn localize_home(page: &servo::WebView) {
+    static HOME: std::sync::LazyLock<Url> = std::sync::LazyLock::new(home_url);
+    if page.url().as_ref() != Some(&*HOME) {
+        return;
+    }
+    let lang = crate::language::LANGUAGES[crate::language::current()].0;
+    let title = tr("Новая вкладка");
+    let heading =
+        tr("Ищите из адресной строки и спрашивайте<br>локального ассистента об открытой странице.");
+    page.evaluate_javascript(format!(
+        "document.documentElement.lang={lang:?}; document.title={title:?}; document.querySelector('h1').innerHTML={heading:?};"
+    ), |_| {});
 }
 
 fn internal_page(bytes: &[u8]) -> Url {
@@ -53,7 +68,7 @@ pub struct AddressBar {
     content: String,
     /// The last address set from outside, restored by Escape.
     url: String,
-    placeholder: SharedString,
+    placeholder: &'static str,
     error: Option<&'static str>,
     submit: std::rc::Rc<Submit>,
     /// The browser's address field shows just the host until focused.
@@ -111,7 +126,7 @@ impl AddressBar {
             focus,
             content: text.to_owned(),
             url: text.to_owned(),
-            placeholder: placeholder.into(),
+            placeholder,
             error: None,
             submit: std::rc::Rc::new(submit),
             compact: false,
@@ -659,7 +674,7 @@ impl Element for TextElement {
         let style = window.text_style();
         let empty = bar.content.is_empty();
         let text: SharedString = if empty {
-            bar.placeholder.clone()
+            SharedString::from(tr(bar.placeholder))
         } else if bar.masked {
             "*".repeat(bar.content.len()).into()
         } else {
@@ -812,9 +827,7 @@ impl Render for AddressBar {
             });
             match host {
                 Some(host) => div().overflow_hidden().whitespace_nowrap().child(host),
-                None => div()
-                    .text_color(rgb(0xa4a9a9))
-                    .child(self.placeholder.clone()),
+                None => div().text_color(rgb(0xa4a9a9)).child(tr(self.placeholder)),
             }
         });
         div()

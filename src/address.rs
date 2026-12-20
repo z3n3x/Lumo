@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::language::translate as tr;
 use std::net::Ipv4Addr;
 
 use url::{Host, Url};
@@ -19,7 +20,7 @@ fn valid_web_url(url: &Url) -> bool {
 
 pub fn parse_address(input: &str) -> Result<Url, &'static str> {
     let input = input.trim();
-    let error = INVALID_ADDRESS;
+    let error = tr(INVALID_ADDRESS);
     if input.is_empty()
         || input
             .chars()
@@ -70,10 +71,10 @@ pub fn parse_address(input: &str) -> Result<Url, &'static str> {
 pub fn resolve_address_bar(input: &str) -> Result<Url, &'static str> {
     let input = input.trim();
     if input.is_empty() {
-        return Err(EMPTY_INPUT);
+        return Err(tr(EMPTY_INPUT));
     }
     if input.chars().any(char::is_control) {
-        return Err(INVALID_ADDRESS);
+        return Err(tr(INVALID_ADDRESS));
     }
 
     let authority = input.split(['/', '?', '#']).next().unwrap_or_default();
@@ -107,7 +108,7 @@ pub fn resolve_address_bar(input: &str) -> Result<Url, &'static str> {
                 .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
     });
     if non_web_or_path {
-        return Err(INVALID_ADDRESS);
+        return Err(tr(INVALID_ADDRESS));
     }
     if explicit_web
         || other_explicit_scheme

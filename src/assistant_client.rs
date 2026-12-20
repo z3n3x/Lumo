@@ -5,6 +5,7 @@
 //! Read-only, local OpenAI-compatible completions. This client deliberately
 //! cannot resolve hostnames, use a proxy, follow redirects or invoke tools.
 
+use crate::language::translate as tr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -52,7 +53,7 @@ struct Endpoint {
 
 fn endpoint(input: &str) -> Result<Endpoint, String> {
     let invalid = || {
-        "Укажите локальный HTTP-адрес, например http://127.0.0.1:1234 или http://localhost:1234/v1."
+        tr("Укажите локальный HTTP-адрес, например http://127.0.0.1:1234 или http://localhost:1234/v1.")
             .to_owned()
     };
     if input.len() > 512 {
@@ -95,11 +96,11 @@ pub fn validate_settings(settings: &AssistantSettings) -> Result<(), String> {
     endpoint(&settings.base_url)?;
     let model = settings.model.trim();
     if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
-        return Err("Введите корректный идентификатор модели из LM Studio.".into());
+        return Err(tr("Введите корректный идентификатор модели из LM Studio.").into());
     }
     let key = settings.api_key.trim();
     if key.len() > 4096 || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err("API-ключ должен содержать печатные символы без пробелов.".into());
+        return Err(tr("API-ключ должен содержать печатные символы без пробелов.").into());
     }
     Ok(())
 }
@@ -139,13 +140,13 @@ pub fn ask(
     validate_settings(settings)?;
     let question = question.trim();
     if question.is_empty() {
-        return Err("Введите вопрос.".into());
+        return Err(tr("Введите вопрос.").into());
     }
     if question.len() > QUESTION_BUDGET {
-        return Err("Вопрос слишком длинный. Сократите его и отправьте снова.".into());
+        return Err(tr("Вопрос слишком длинный. Сократите его и отправьте снова.").into());
     }
     if page_text.trim().is_empty() {
-        return Err("Не удалось прочитать текст текущей страницы.".into());
+        return Err(tr("Не удалось прочитать текст текущей страницы.").into());
     }
     let target = endpoint(&settings.base_url)?;
     let mut messages = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
@@ -173,13 +174,14 @@ pub fn ask(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| "Не удалось запустить соединение с сервером.".to_owned())?;
+        .map_err(|_| tr("Не удалось запустить соединение с сервером.").to_owned())?;
 
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(150), request(target, key, body))
             .await
             .map_err(|_| {
-                "Модель не ответила вовремя. Проверьте LM Studio или сократите вопрос.".to_owned()
+                tr("Модель не ответила вовремя. Проверьте LM Studio или сократите вопрос.")
+                    .to_owned()
             })?
     })
 }
@@ -187,7 +189,7 @@ pub fn ask(
 async fn request(target: Endpoint, key: &str, body: String) -> Result<String, String> {
     let address = SocketAddr::new(target.ip, target.port);
     let connect_error = || {
-        "Не удалось подключиться. Проверьте адрес и запущен ли локальный сервер LM Studio."
+        tr("Не удалось подключиться. Проверьте адрес и запущен ли локальный сервер LM Studio.")
             .to_owned()
     };
     let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(address)).await;
@@ -205,7 +207,7 @@ async fn request(target: Endpoint, key: &str, body: String) -> Result<String, St
         .map_err(|_| connect_error())?,
         _ => return Err(connect_error()),
     };
-    let protocol_error = || "Не удалось получить HTTP-ответ от сервера.".to_owned();
+    let protocol_error = || tr("Не удалось получить HTTP-ответ от сервера.").to_owned();
     let (mut sender, conn) = http1::handshake(TokioIo::new(tcp))
         .await
         .map_err(|_| protocol_error())?;
@@ -219,7 +221,7 @@ async fn request(target: Endpoint, key: &str, body: String) -> Result<String, St
         .header(header::CONNECTION, "close");
     if !key.is_empty() {
         let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| "Некорректный API-ключ.".to_owned())?;
+            .map_err(|_| tr("Некорректный API-ключ.").to_owned())?;
         value.set_sensitive(true);
         request = request.header(header::AUTHORIZATION, value);
     }
@@ -233,34 +235,38 @@ async fn request(target: Endpoint, key: &str, body: String) -> Result<String, St
     if !response.status().is_success() {
         // The response body could echo secrets, including the prompt or API key.
         return Err(match response.status().as_u16() {
-            401 | 403 => "Сервер отклонил API-ключ. Проверьте его в настройках помощника.".into(),
-            404 => {
-                "Сервер не нашёл модель или API. Проверьте идентификатор модели и адрес LM Studio."
-                    .into()
+            401 | 403 => {
+                tr("Сервер отклонил API-ключ. Проверьте его в настройках ассистента.").into()
             }
-            429 => "Локальный сервер занят. Попробуйте ещё раз.".into(),
+            404 => tr(
+                "Сервер не нашёл модель или API. Проверьте идентификатор модели и адрес LM Studio.",
+            )
+            .into(),
+            429 => tr("Локальный сервер занят. Попробуйте ещё раз.").into(),
             status => format!(
-                "Сервер вернул HTTP {status}. Проверьте сервер и загруженную модель."
+                "HTTP {status}. {}",
+                tr("Проверьте сервер и загруженную модель.")
             ),
         });
     }
     let body = Limited::new(response.into_body(), RESPONSE_BUDGET)
         .collect()
         .await
-        .map_err(|_| "Ответ модели слишком большой или соединение было прервано.".to_owned())?
+        .map_err(|_| tr("Ответ модели слишком большой или соединение было прервано.").to_owned())?
         .to_bytes();
     let value: Value = serde_json::from_slice(&body)
-        .map_err(|_| "Модель вернула неверный формат ответа.".to_owned())?;
+        .map_err(|_| tr("Модель вернула неверный формат ответа.").to_owned())?;
     let text = value
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .ok_or_else(|| "Модель вернула пустой ответ.".to_owned())?;
+        .ok_or_else(|| tr("Модель вернула пустой ответ.").to_owned())?;
     if text.len() > ANSWER_BUDGET {
         Ok(format!(
-            "{}\n\n[Ответ сокращён]",
-            capped(text, ANSWER_BUDGET)
+            "{}\n\n[{}]",
+            capped(text, ANSWER_BUDGET),
+            tr("Ответ сокращён")
         ))
     } else {
         Ok(text.to_owned())
