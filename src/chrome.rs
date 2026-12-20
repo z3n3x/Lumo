@@ -432,36 +432,50 @@ impl Preview {
                         .child(self.address_bar.clone()),
                 )
                 .when(self.assistant_mode.enabled(), |toolbar| {
+                    let pending = self.assistant_pending();
                     toolbar
                         .child(div().w(px(1.)).h(px(20.)).flex_none().bg(border()))
                         .child(
                             div()
                                 .id("assistant-toggle")
+                                .relative()
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .justify_center()
                                 .h(px(29.))
-                                .px(px(9.))
+                                .px(px(8.))
                                 .rounded(px(5.))
                                 .when(self.assistant_open, |el| el.bg(hover_bg()))
                                 .text_size(px(12.))
                                 .text_color(if self.assistant_open { ink() } else { muted() })
                                 .cursor_pointer()
                                 .hover(|el| el.bg(hover_bg()).text_color(ink()))
-                                .w(px(112.))
-                                .justify_center()
-                                .when(self.assistant_pending(), |button| {
-                                    button.child(assistant_activity())
-                                })
-                                .when(!self.assistant_pending(), |button| {
-                                    button
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .when(pending, |label| label.opacity(0.))
                                         .child(icon(
                                             "sparkle",
                                             px(14.),
                                             if self.assistant_open { ink() } else { muted() },
                                         ))
-                                        .child(tr("Ассистент"))
+                                        .child(tr("Ассистент")),
+                                )
+                                .when(pending, |button| {
+                                    button.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.))
+                                            .top(px(0.))
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(assistant_activity()),
+                                    )
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_assistant(window, cx)
