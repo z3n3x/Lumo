@@ -59,6 +59,8 @@ pub fn init(content_process: bool) {
         });
     }
 
+    script::navigation_diagnostics::set_observer(record_navigation);
+
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Some(location) = info.location() {
@@ -120,6 +122,37 @@ pub fn record(event: &str, detail: fmt::Arguments<'_>) {
     );
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log.path) {
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn record_navigation(view: servo::WebViewId, event: script::navigation_diagnostics::Event) {
+    use script::navigation_diagnostics::Event;
+
+    match event {
+        Event::Response {
+            status,
+            cloudflare_challenge,
+        } => {
+            let challenge = if cloudflare_challenge {
+                "cloudflare"
+            } else {
+                "not_detected"
+            };
+            record(
+                "navigation_http",
+                format_args!("view={view:?} status={status} challenge={challenge}"),
+            );
+        }
+        Event::NetworkError {
+            category,
+            during_body,
+        } => {
+            let phase = if during_body { "body" } else { "response" };
+            record(
+                "navigation_network_error",
+                format_args!("view={view:?} phase={phase} category={category}"),
+            );
+        }
     }
 }
 

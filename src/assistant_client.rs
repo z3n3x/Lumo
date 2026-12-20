@@ -129,7 +129,8 @@ fn page_origin(page_url: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn ask(
+#[cfg(test)]
+fn ask(
     settings: &AssistantSettings,
     title: &str,
     page_url: &str,
@@ -137,6 +138,26 @@ pub fn ask(
     history: &[(String, String)],
     question: &str,
 ) -> Result<String, String> {
+    ask_cancellable(
+        settings, title, page_url, page_text, history, question, None,
+    )
+}
+
+pub fn ask_cancellable(
+    settings: &AssistantSettings,
+    title: &str,
+    page_url: &str,
+    page_text: &str,
+    history: &[(String, String)],
+    question: &str,
+    cancellation: Option<async_channel::Receiver<()>>,
+) -> Result<String, String> {
+    if cancellation
+        .as_ref()
+        .is_some_and(async_channel::Receiver::is_closed)
+    {
+        return Err(tr("Запрос отменён.").into());
+    }
     validate_settings(settings)?;
     let question = question.trim();
     if question.is_empty() {
@@ -177,12 +198,26 @@ pub fn ask(
         .map_err(|_| tr("Не удалось запустить соединение с сервером.").to_owned())?;
 
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(150), request(target, key, body))
+        let request = async {
+            tokio::time::timeout(Duration::from_secs(150), request(target, key, body))
+                .await
+                .map_err(|_| {
+                    tr("Модель не ответила вовремя. Проверьте LM Studio или сократите вопрос.")
+                        .to_owned()
+                })?
+        };
+        if let Some(cancellation) = cancellation {
+            futures_lite::future::or(
+                async {
+                    let _ = cancellation.recv().await;
+                    Err(tr("Запрос отменён.").into())
+                },
+                request,
+            )
             .await
-            .map_err(|_| {
-                tr("Модель не ответила вовремя. Проверьте LM Studio или сократите вопрос.")
-                    .to_owned()
-            })?
+        } else {
+            request.await
+        }
     })
 }
 
@@ -325,6 +360,22 @@ mod tests {
     fn http_response(status: &str, body: &str, extra_headers: &str) -> Vec<u8> {
         format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}", body.len())
             .into_bytes()
+    }
+
+    #[test]
+    fn cancelled_request_does_not_reach_endpoint_validation() {
+        let (tx, rx) = async_channel::bounded(1);
+        tx.close();
+        let result = ask_cancellable(
+            &AssistantSettings::default(),
+            "",
+            "",
+            "Text",
+            &[],
+            "Question",
+            Some(rx),
+        );
+        assert_eq!(result, Err(tr("Запрос отменён.").to_owned()));
     }
 
     #[test]

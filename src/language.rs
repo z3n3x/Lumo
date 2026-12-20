@@ -65,6 +65,14 @@ fn localized(key: &str, index: usize) -> &str {
         ),
         "Новая вкладка" => ("New tab", "Nueva pestaña"),
         "Ассистент" => ("Assistant", "Asistente"),
+        "ИИ-ассистент" => ("AI assistant", "Asistente de IA"),
+        "Вкл." => ("On", "Sí"),
+        "Выкл." => ("Off", "No"),
+        "Запрос отменён." => ("Request cancelled.", "Solicitud cancelada."),
+        "Не удалось сохранить режим ассистента." => (
+            "Could not save the assistant setting.",
+            "No se pudo guardar el ajuste del asistente.",
+        ),
         "Страница закрылась с ошибкой. Обновите её или введите другой адрес." => {
             (
                 "This page crashed. Reload it or enter another address.",

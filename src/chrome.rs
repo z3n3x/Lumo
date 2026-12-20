@@ -378,91 +378,97 @@ impl Preview {
             .child(self.resource_meter(cx))
             .child(windows_caption_buttons());
 
-        let toolbar = div()
-            .h(px(41.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(3.))
-            .px(px(7.))
-            .bg(panel_bg())
-            .border_b_1()
-            .border_color(border())
-            .child(
-                icon_button("back", "back", can_back).on_click(cx.listener(|this, _, _, cx| {
-                    if this.page.can_go_back() {
-                        this.clear_page_crash();
-                        this.page.go_back(1);
-                        this.wakes.wake();
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                icon_button("forward", "forward", can_forward).on_click(cx.listener(
+        let toolbar =
+            div()
+                .h(px(41.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .px(px(7.))
+                .bg(panel_bg())
+                .border_b_1()
+                .border_color(border())
+                .child(icon_button("back", "back", can_back).on_click(cx.listener(
                     |this, _, _, cx| {
-                        if this.page.can_go_forward() {
+                        if this.page.can_go_back() {
                             this.clear_page_crash();
-                            this.page.go_forward(1);
+                            this.page.go_back(1);
                             this.wakes.wake();
                             cx.notify();
                         }
                     },
-                )),
-            )
-            .child(
-                icon_button("reload", "reload", true).on_click(cx.listener(|this, _, _, cx| {
-                    this.clear_page_crash();
-                    this.page.reload();
-                    this.wakes.wake();
-                    cx.notify();
-                })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .px(px(9.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.))
-                    .text_color(ink())
-                    .child(self.address_bar.clone()),
-            )
-            .child(div().w(px(1.)).h(px(20.)).flex_none().bg(border()))
-            .child(
-                div()
-                    .id("assistant-toggle")
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(29.))
-                    .px(px(9.))
-                    .rounded(px(5.))
-                    .when(self.assistant_open, |el| el.bg(hover_bg()))
-                    .text_size(px(12.))
-                    .text_color(if self.assistant_open { ink() } else { muted() })
-                    .cursor_pointer()
-                    .hover(|el| el.bg(hover_bg()).text_color(ink()))
-                    .w(px(112.))
-                    .justify_center()
-                    .when(self.assistant_pending(), |button| {
-                        button.child(assistant_activity())
-                    })
-                    .when(!self.assistant_pending(), |button| {
-                        button
-                            .child(icon(
-                                "sparkle",
-                                px(14.),
-                                if self.assistant_open { ink() } else { muted() },
-                            ))
-                            .child(tr("Ассистент"))
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_assistant(window, cx))),
-            )
-            .child(self.menu_button(cx));
+                )))
+                .child(
+                    icon_button("forward", "forward", can_forward).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if this.page.can_go_forward() {
+                                this.clear_page_crash();
+                                this.page.go_forward(1);
+                                this.wakes.wake();
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(icon_button("reload", "reload", true).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.clear_page_crash();
+                        this.page.reload();
+                        this.wakes.wake();
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(13.))
+                        .text_color(ink())
+                        .child(self.address_bar.clone()),
+                )
+                .when(self.assistant_mode.enabled(), |toolbar| {
+                    toolbar
+                        .child(div().w(px(1.)).h(px(20.)).flex_none().bg(border()))
+                        .child(
+                            div()
+                                .id("assistant-toggle")
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(29.))
+                                .px(px(9.))
+                                .rounded(px(5.))
+                                .when(self.assistant_open, |el| el.bg(hover_bg()))
+                                .text_size(px(12.))
+                                .text_color(if self.assistant_open { ink() } else { muted() })
+                                .cursor_pointer()
+                                .hover(|el| el.bg(hover_bg()).text_color(ink()))
+                                .w(px(112.))
+                                .justify_center()
+                                .when(self.assistant_pending(), |button| {
+                                    button.child(assistant_activity())
+                                })
+                                .when(!self.assistant_pending(), |button| {
+                                    button
+                                        .child(icon(
+                                            "sparkle",
+                                            px(14.),
+                                            if self.assistant_open { ink() } else { muted() },
+                                        ))
+                                        .child(tr("Ассистент"))
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_assistant(window, cx)
+                                })),
+                        )
+                })
+                .child(self.menu_button(cx));
 
         (tab_strip, toolbar)
     }

@@ -4229,6 +4229,7 @@ impl ScriptThread {
             .iter_mut()
             .find(|&&mut (pipeline_id, _)| pipeline_id == id);
         if let Some(&mut (_, ref mut ctxt)) = parser {
+            ctxt.observe_navigation_response(&fetch_metadata);
             ctxt.process_response(self, cx, fetch_metadata);
         }
     }

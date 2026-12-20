@@ -2,7 +2,7 @@ use gpui::{Context, Div, IntoElement, Window, div, prelude::*, px, rgb};
 use servo::EventLoopWaker;
 
 use crate::{
-    Preview, chrome, diagnostics,
+    Preview, assistant, assistant_mode, chrome, diagnostics,
     language::{self, LANGUAGES, translate as tr},
 };
 
@@ -13,7 +13,7 @@ pub struct SettingsMenu {
     error: Option<&'static str>,
 }
 
-fn row(id: &'static str, name: &str, detail: &str) -> gpui::Stateful<Div> {
+fn menu_row(id: &'static str, name: &str) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -25,7 +25,35 @@ fn row(id: &'static str, name: &str, detail: &str) -> gpui::Stateful<Div> {
         .cursor_pointer()
         .hover(|r| r.bg(rgb(0x343838)))
         .child(name.to_owned())
-        .child(div().text_color(chrome::muted()).child(detail.to_owned()))
+}
+
+fn row(id: &'static str, name: &str, detail: &str) -> gpui::Stateful<Div> {
+    menu_row(id, name).child(div().text_color(chrome::muted()).child(detail.to_owned()))
+}
+
+fn switch(enabled: bool) -> impl IntoElement {
+    div()
+        .flex()
+        .gap(px(7.))
+        .items_center()
+        .text_color(chrome::muted())
+        .child(if enabled {
+            tr("Вкл.")
+        } else {
+            tr("Выкл.")
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w(px(30.))
+                .h(px(17.))
+                .px(px(2.))
+                .rounded(px(9.))
+                .bg(rgb(if enabled { 0x48685c } else { 0x3a3e3e }))
+                .when(enabled, |track| track.justify_end())
+                .child(div().size(px(13.)).rounded(px(7.)).bg(chrome::ink())),
+        )
 }
 
 impl Preview {
@@ -103,6 +131,22 @@ impl Preview {
             }
         }
         menu.child(div().h(px(1.)).bg(chrome::border()).my_1())
+            .child(
+                menu_row("assistant-mode", tr("ИИ-ассистент"))
+                    .child(switch(self.assistant_mode.enabled()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let enabled = !this.assistant_mode.enabled();
+                        let saved = assistant::mode_path()
+                            .is_some_and(|path| assistant_mode::save(&path, enabled).is_ok());
+                        // Disabling works for this session even if persistence fails.
+                        if saved || !enabled {
+                            this.set_assistant_enabled(enabled, window, cx);
+                        }
+                        this.menu.error =
+                            (!saved).then_some("Не удалось сохранить режим ассистента.");
+                        cx.notify();
+                    })),
+            )
             .child(
                 row("clear-logs", tr("Очистить логи"), &size).on_click(cx.listener(
                     |this, _, _, cx| {

@@ -21,6 +21,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde_json = "1"
 servo = { version = "=0.8.0", default-features = false, features = ["bundled", "js_jit", "multiprocess", "clipboard", "devtools", "subtlecrypto", "webgl", "brotli-compression-stream"] }
+script = { package = "servo-script", version = "=0.8.0", default-features = false }
 tokio = { version = "1", features = ["net", "rt", "time"] }
 unicode-segmentation = "1"
 url = "2.5"

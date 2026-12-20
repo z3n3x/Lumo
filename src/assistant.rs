@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::{
     Preview,
-    assistant_client::{AssistantSettings, ask, validate_settings},
+    assistant_client::{AssistantSettings, ask_cancellable, validate_settings},
     assistant_markdown::{Block, BlockKind, parse_markdown},
     navigation::{AddressBar, demo_url},
 };
@@ -71,6 +71,10 @@ pub(crate) fn settings_path() -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
     }?;
     Some(base.join("FastBrowser").join("assistant.json"))
+}
+
+pub(super) fn mode_path() -> Option<PathBuf> {
+    settings_path().map(|path| path.with_file_name("assistant-mode.txt"))
 }
 
 fn load_settings() -> AssistantSettings {
@@ -161,13 +165,44 @@ impl Assistant {
 
     fn reset_conversation(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.pending = false;
         self.turns.clear();
         self.error = None;
     }
 }
 
 impl Preview {
+    pub(super) fn set_assistant_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.assistant_mode.set_enabled(enabled);
+        if !enabled {
+            let restore_page_focus = self.assistant_open || self.selection_assistant.is_some();
+            self.assistant_open = false;
+            self.selection_assistant = None;
+            self.assistant.scope = None;
+            self.assistant.motion = None;
+            self.assistant.editing = false;
+            self.assistant.reset_conversation();
+            self.assistant
+                .composer
+                .update(cx, |field, cx| field.clear(cx));
+            if restore_page_focus {
+                window.focus(&self.focus);
+                self.page.set_focused(true);
+                self.wakes.wake();
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn toggle_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.assistant_mode.enabled() {
+            return;
+        }
         self.assistant_open = !self.assistant_open;
         self.assistant.motion =
             sidebar_motion_enabled().then(|| (Instant::now(), self.assistant.progress));
@@ -215,6 +250,9 @@ impl Preview {
         if !self.assistant_open || self.assistant.pending || self.assistant.editing {
             return;
         }
+        let Some(cancellation) = self.assistant_mode.cancellation() else {
+            return;
+        };
         let question = question.trim();
         if question.is_empty() {
             return;
@@ -291,6 +329,7 @@ impl Preview {
                     .update(|_, cx| {
                         weak.update(cx, |view, _| {
                             view.assistant.generation == generation
+                                && view.assistant_mode.enabled()
                                 && view.page_scope().as_ref() == Some(&scope)
                         })
                     })
@@ -306,7 +345,15 @@ impl Preview {
                     match std::thread::Builder::new()
                         .name("local-assistant".into())
                         .spawn(move || {
-                            let result = ask(&settings, &title, &site, &text, &history, &q);
+                            let result = ask_cancellable(
+                                &settings,
+                                &title,
+                                &site,
+                                &text,
+                                &history,
+                                &q,
+                                Some(cancellation),
+                            );
                             let _ = tx.try_send(result);
                         }) {
                         Ok(_) => rx.recv().await.unwrap_or_else(|_| {
@@ -320,8 +367,11 @@ impl Preview {
 
                 let _ = cx.update(|_, cx| {
                     weak.update(cx, |view, cx| {
-                        view.assistant.pending = false;
+                        if view.assistant.generation == generation {
+                            view.assistant.pending = false;
+                        }
                         if view.assistant.generation == generation
+                            && view.assistant_mode.enabled()
                             && view.page_scope().as_ref() == Some(&scope)
                         {
                             match reply {

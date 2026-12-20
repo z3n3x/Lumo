@@ -11,6 +11,7 @@ mod address;
 mod assistant;
 mod assistant_client;
 mod assistant_markdown;
+mod assistant_mode;
 mod chrome;
 mod controls;
 mod diagnostics;
@@ -212,6 +213,7 @@ struct Preview {
     active: usize,
     menu: settings_menu::SettingsMenu,
     assistant_open: bool,
+    assistant_mode: assistant_mode::AssistantMode,
     assistant: assistant::Assistant,
     tab_scroll: gpui::ScrollHandle,
     /// The Ctrl-Tab switcher, with the tab it would switch to.
@@ -338,6 +340,9 @@ impl Preview {
             active: 0,
             menu: Default::default(),
             assistant_open: false,
+            assistant_mode: assistant_mode::AssistantMode::new(
+                assistant::mode_path().is_none_or(|path| assistant_mode::load(&path)),
+            ),
             assistant: assistant::Assistant::new(window, cx),
             tab_scroll: gpui::ScrollHandle::new(),
             switcher: None,

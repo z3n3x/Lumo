@@ -1,0 +1,51 @@
+name: Lumo diagnostic Windows build
+
+on:
+  push:
+    branches: [debug]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lumo-debug-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/debug'
+    runs-on: windows-2025
+    timeout-minutes: 75
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Rust and native build tools
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $nasm = Join-Path "$env:ProgramFiles" "NASM"
+            if (Test-Path "$nasm\nasm.exe") { $nasm | Out-File -FilePath $env:GITHUB_PATH -Append }
+          }
+      - name: Build Windows x64 executable
+        shell: pwsh
+        run: |
+          cargo +1.100.1 build --locked --release --target x86_64-pc-windows-msvc -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/gpu-browser.exe dist/Lumo-Debug.exe
+          $sha = (Get-FileHash dist/Lumo-Debug.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  Lumo-Debug.exe" | Set-Content dist/Lumo-Debug.sha256 -Encoding ascii
+      - name: Upload diagnostic executable
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Lumo-debug-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 3

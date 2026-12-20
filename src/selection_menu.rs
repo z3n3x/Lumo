@@ -15,7 +15,7 @@ use crate::{
     Preview,
     address::search_url,
     assistant::render_reply,
-    assistant_client::ask,
+    assistant_client::ask_cancellable,
     assistant_markdown::{Block, parse_markdown},
     chrome,
     controls::Control,
@@ -187,7 +187,13 @@ impl Preview {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = px(226.);
-        let at = popup_at(self.menu_anchor(menu), window, width, px(110.));
+        let enabled = self.assistant_mode.enabled();
+        let at = popup_at(
+            self.menu_anchor(menu),
+            window,
+            width,
+            px(if enabled { 110. } else { 79. }),
+        );
         let items = [
             tr("Скопировать"),
             tr("Спросить ассистента"),
@@ -208,54 +214,61 @@ impl Preview {
             .text_color(chrome::ink())
             .text_size(px(13.))
             .shadow_lg()
-            .children(items.into_iter().enumerate().map(|(index, label)| {
-                div()
-                    .id(("selection-item", index))
-                    .flex()
-                    .items_center()
-                    .h(px(31.))
-                    .px_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|row| row.bg(rgb(0x333737)))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let Some(Control::Menu(
-                            menu,
-                            MenuSelection::Text {
-                                excerpt: text,
-                                page,
-                                revision,
-                            },
-                        )) = this.control.take()
-                        else {
-                            return;
-                        };
-                        if page != this.page.id() || revision != this.events.document_revision(page)
-                        {
-                            menu.dismiss();
-                            this.wakes.wake();
-                            cx.notify();
-                            return;
-                        }
-                        match index {
-                            0 => menu.select(ContextMenuAction::Copy),
-                            1 => {
-                                let anchor = this.menu_anchor(&menu);
-                                menu.dismiss();
-                                this.open_selection_assistant(text, anchor, window, cx);
-                            }
-                            _ => {
-                                menu.dismiss();
-                                let query: String = text.chars().take(2000).collect();
-                                this.new_tab(Some(search_url(&query)), window, cx);
-                            }
-                        }
-                        this.wakes.wake();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-            }))
+            .children(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| enabled || *index != 1)
+                    .map(|(index, label)| {
+                        div()
+                            .id(("selection-item", index))
+                            .flex()
+                            .items_center()
+                            .h(px(31.))
+                            .px_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|row| row.bg(rgb(0x333737)))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let Some(Control::Menu(
+                                    menu,
+                                    MenuSelection::Text {
+                                        excerpt: text,
+                                        page,
+                                        revision,
+                                    },
+                                )) = this.control.take()
+                                else {
+                                    return;
+                                };
+                                if page != this.page.id()
+                                    || revision != this.events.document_revision(page)
+                                {
+                                    menu.dismiss();
+                                    this.wakes.wake();
+                                    cx.notify();
+                                    return;
+                                }
+                                match index {
+                                    0 => menu.select(ContextMenuAction::Copy),
+                                    1 => {
+                                        let anchor = this.menu_anchor(&menu);
+                                        menu.dismiss();
+                                        this.open_selection_assistant(text, anchor, window, cx);
+                                    }
+                                    _ => {
+                                        menu.dismiss();
+                                        let query: String = text.chars().take(2000).collect();
+                                        this.new_tab(Some(search_url(&query)), window, cx);
+                                    }
+                                }
+                                this.wakes.wake();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                    }),
+            )
     }
 
     fn open_selection_assistant(
@@ -265,6 +278,9 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.assistant_mode.enabled() {
+            return;
+        }
         let weak = cx.entity().downgrade();
         let question = cx.new(|cx| {
             AddressBar::field(
@@ -315,6 +331,9 @@ impl Preview {
     }
 
     fn ask_selection(&mut self, question: &str, cx: &mut Context<Self>) {
+        let Some(cancellation) = self.assistant_mode.cancellation() else {
+            return;
+        };
         self.invalidate_selection_assistant(cx);
         let Some(state) = self.selection_assistant.as_mut() else {
             return;
@@ -337,7 +356,15 @@ impl Preview {
         let thread = std::thread::Builder::new()
             .name("selection-assistant".into())
             .spawn(move || {
-                let _ = tx.try_send(ask(&settings, &title, &url, &text, &[], &question));
+                let _ = tx.try_send(ask_cancellable(
+                    &settings,
+                    &title,
+                    &url,
+                    &text,
+                    &[],
+                    &question,
+                    Some(cancellation),
+                ));
             });
         if thread.is_err() {
             state.status = Answer::Error(tr("Не удалось запустить локальный запрос.").into());

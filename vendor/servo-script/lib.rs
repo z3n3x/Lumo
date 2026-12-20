@@ -39,6 +39,7 @@ pub mod layout_dom;
 pub(crate) mod messaging;
 pub(crate) mod mime;
 mod navigation;
+pub mod navigation_diagnostics;
 mod realms;
 mod routed_promise;
 mod runtime;

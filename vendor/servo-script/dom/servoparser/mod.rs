@@ -970,6 +970,7 @@ pub(crate) struct ParserContext {
     is_synthesized_document: bool,
     /// Has a document already been loaded (relevant for checking the resource header)
     has_loaded_document: bool,
+    observed_http_response: bool,
     /// The [`WebViewId`] of the `WebView` associated with this document.
     webview_id: WebViewId,
     /// The [`PipelineId`] of the `Pipeline` associated with this document.
@@ -1006,6 +1007,7 @@ impl ParserContext {
             parser: None,
             is_synthesized_document: false,
             has_loaded_document: false,
+            observed_http_response: false,
             webview_id,
             pipeline_id,
             url,
@@ -1380,6 +1382,26 @@ impl ParserContext {
         document.notify_embedder_of_load_completion();
     }
 
+    /// Called only for fetch messages, not for synchronous documents.
+    pub(crate) fn observe_navigation_response(
+        &mut self,
+        result: &Result<FetchMetadata, NetworkError>,
+    ) {
+        if self.parent_info.is_some() {
+            return;
+        }
+        match result {
+            Ok(response) => {
+                self.observed_http_response =
+                    crate::navigation_diagnostics::response(self.webview_id, response.metadata());
+            },
+            Err(error) if matches!(self.url.scheme(), "http" | "https") => {
+                crate::navigation_diagnostics::error(self.webview_id, error, false);
+            },
+            Err(_) => {},
+        }
+    }
+
     /// Implements parts of
     /// <https://html.spec.whatwg.org/multipage/#attempt-to-populate-the-history-entry's-document>
     pub(crate) fn process_response(
@@ -1657,6 +1679,9 @@ impl ParserContext {
         }
 
         if let Err(error) = &status {
+            if self.observed_http_response {
+                crate::navigation_diagnostics::error(self.webview_id, error, true);
+            }
             // TODO(Savago): we should send a notification to callers #5463.
             debug!("Failed to load page URL {}, error: {error:?}", self.url);
         }
