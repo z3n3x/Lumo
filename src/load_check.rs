@@ -1,0 +1,151 @@
+//! Debug-only load checks. No interaction with an open
+//! browser. Report counts and failure classes only.
+use super::*;
+use std::time::Instant;
+
+pub const SUMMARY: &str = r#"(() => {
+    const body = document.body;
+    const text = (body && body.innerText || "").slice(0, 30000);
+    const title = document.title || "";
+    const done = new Set(performance.getEntriesByType("resource").map(r => r.name));
+    const pending = Array.from(document.scripts).filter(s=>s.src && !s.async && !s.defer && !done.has(s.src));
+    return JSON.stringify({
+        ready: document.readyState,
+        pendingScripts:pending.length,
+        visible:document.visibilityState,
+        parserAtPending:pending.includes(document.scripts[document.scripts.length-1]),
+        protocol: [...new Set(performance.getEntriesByType("resource").map(e=>e.nextHopProtocol))],
+        sameCdn:pending.length?performance.getEntriesByType("resource").filter(e=>e.name.startsWith(new URL(pending[0].src).origin+"/")).length:0,
+        resources:done.size,
+        nav:performance.getEntriesByType("navigation").map(n=>[n.responseStatus,Math.round(n.responseEnd),Math.round(n.domInteractive),n.nextHopProtocol]),
+        pendingSameSite:pending.filter(s=>new URL(s.src).origin===location.origin).length,
+        search:!!document.querySelector("input[type=search],input[name=q],form[role=search]"),
+        signIn:/войти|вход|sign in/i.test(text),
+        rateLimited:/requesting a lot|too many requests|слишком много запросов/i.test(text+" "+title),
+        bodyHeight:body&&body.scrollHeight,
+        chars: text.length, links: document.links.length,
+        buttons: document.querySelectorAll("button").length,
+        scripts: document.scripts.length,
+        frames: document.querySelectorAll("iframe").length,
+        challenge: /requesting a lot|too many requests|challenge|captcha|just a moment|verify you are human|не робот|проверка браузера/i.test(title+" "+text+" "+location.pathname),
+        appError: /page couldn.t load|cannot load|client.side exception|application error|something went wrong|что-то пошло не так/i.test(text),
+        loading: /loading|загрузка/i.test(text),
+        images: Array.from(document.images).filter(img=>img.naturalWidth>0).length
+    });
+})()"#;
+
+pub fn run(url: Url) -> Result<(), Box<dyn std::error::Error>> {
+    let surface = Rc::new(
+        SoftwareRenderingContext::new(PhysicalSize::new(1180, 760))
+            .map_err(|_| "surface unavailable")?,
+    );
+    let (send, _recv) = async_channel::bounded(1);
+    let wakes = BrowserWake(send);
+    let servo = build_servo(&wakes);
+    let events = Rc::new(PageEvents {
+        diagnostics: std::env::var_os("GPU_BROWSER_DIAGNOSTICS").is_some(),
+        ..Default::default()
+    });
+    let page = WebViewBuilder::new(&servo, surface.clone())
+        .url(url)
+        .delegate(events.clone())
+        .build();
+    page.show();
+    page.set_focused(true);
+    let start = Instant::now();
+    let mut times = [3, 8, 15, 23].into_iter().peekable();
+    while start.elapsed() < Duration::from_secs(26) {
+        servo.spin_event_loop();
+        if events.frame_ready.replace(false) {
+            page.paint();
+            surface.present();
+        }
+        if let Some(&t) = times.peek()
+            && start.elapsed().as_secs() >= t
+        {
+            times.next();
+            eprintln!("t={t} load={:?}", page.load_status());
+            page.evaluate_javascript(SUMMARY.to_owned(), move |result| {
+                if let Ok(servo::JSValue::String(value)) = result {
+                    eprintln!("t={t} {value}");
+                } else {
+                    eprintln!("t={t} script_unavailable");
+                }
+            });
+        }
+        if events.crash_changed.get() {
+            return Err("page crashed".into());
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
+    let long = std::env::var_os("LUMO_CHECK_LONG").is_some();
+    let history = std::env::var_os("LUMO_CHECK_HISTORY").is_some();
+    let exercise = std::env::var_os("LUMO_CHECK_TABS").is_some();
+    cx.spawn(async move |cx| {
+        let mut prev = 0;
+        for t in [3, 8, 15, 23, 35, 50, 65, 90, 120, 150] {
+            if t > 23 && !long {
+                break;
+            }
+            gpui::Timer::after(Duration::from_secs(t - prev)).await;
+            prev = t;
+            // Hidden windows do not receive normal display-link callbacks.
+            let _ = cx.update_window(host.into(), |_, window, cx| window.draw(cx).clear());
+            let _ = host.update(cx, |app, window, cx| {
+                eprintln!(
+                    "main tabs={} active={} loading={} scale={} viewport={:?}",
+                    app.tabs.len(),
+                    app.active,
+                    app.is_loading(),
+                    window.scale_factor(),
+                    window.viewport_size()
+                );
+                for (i, tab) in app.tabs.iter().enumerate() {
+                    if let Some(web) = &tab.web {
+                        web.check_layout(i);
+                        let _ = web.view.evaluate_script_with_callback(SUMMARY, move |raw| {
+                            if let Ok(summary) = serde_json::from_str::<String>(&raw) {
+                                eprintln!("t={t} {summary}");
+                                eprintln!("sample tab={i} t={t}");
+                            }
+                        });
+                    }
+                }
+                if history {
+                    eprintln!(
+                        "history t={t} back={} forward={}",
+                        app.can_go_back(),
+                        app.can_go_forward()
+                    );
+                    match t {
+                        8 => app.go_back(),
+                        15 => app.go_forward(),
+                        _ => {}
+                    }
+                }
+                if exercise {
+                    match t {
+                        3 => app.select_tab(1, window, cx),
+                        8 => {
+                            app.menu.open = true;
+                            cx.notify();
+                        }
+                        15 => {
+                            app.menu.open = false;
+                            app.close_tab(1, window, cx);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        gpui::Timer::after(Duration::from_secs(2)).await;
+        let _ = cx.update(|app| app.quit());
+    })
+    .detach();
+}

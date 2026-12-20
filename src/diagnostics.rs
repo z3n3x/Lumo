@@ -95,8 +95,11 @@ pub fn init(content_process: bool) {
 
 pub fn record(event: &str, detail: fmt::Arguments<'_>) {
     let Some(log) = LOG.get() else { return };
-    // Keep room for a final panic even if a long browsing session hits the cap.
-    let cap = if event == "panic" || event == "backtrace" {
+    // Keep room for final process markers after a long browsing session.
+    let cap = if matches!(
+        event,
+        "panic" | "backtrace" | "process_exit_observed" | "content_exit" | "app_exit"
+    ) {
         LIMIT * 2
     } else {
         LIMIT
@@ -142,6 +145,38 @@ fn record_navigation(view: servo::WebViewId, event: script::navigation_diagnosti
                 "navigation_http",
                 format_args!("view={view:?} status={status} challenge={challenge}"),
             );
+        }
+        Event::ScriptError {
+            unhandled_rejection,
+        } => {
+            let kind = if unhandled_rejection {
+                "unhandled_rejection"
+            } else {
+                "exception"
+            };
+            record(
+                "navigation_script_error",
+                format_args!("view={view:?} kind={kind}"),
+            );
+        }
+        Event::ResourceError {
+            destination,
+            status,
+            category,
+        } => {
+            if let Some(status) = status {
+                record(
+                    "navigation_resource_error",
+                    format_args!(
+                        "view={view:?} type={destination} category={category} status={status}"
+                    ),
+                );
+            } else {
+                record(
+                    "navigation_resource_error",
+                    format_args!("view={view:?} type={destination} category={category}"),
+                );
+            }
         }
         Event::NetworkError {
             category,

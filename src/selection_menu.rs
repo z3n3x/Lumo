@@ -271,7 +271,7 @@ impl Preview {
             )
     }
 
-    fn open_selection_assistant(
+    pub(crate) fn open_selection_assistant(
         &mut self,
         excerpt: String,
         anchor: Point<Pixels>,
@@ -335,6 +335,7 @@ impl Preview {
             return;
         };
         self.invalidate_selection_assistant(cx);
+        let current_url = self.current_url();
         let Some(state) = self.selection_assistant.as_mut() else {
             return;
         };
@@ -345,10 +346,8 @@ impl Preview {
         let text = state.excerpt.clone();
         let token = state.token.clone();
         let settings = self.assistant.settings_for_selection();
-        let title = self.page.page_title().unwrap_or_default();
-        let url = self
-            .page
-            .url()
+        let title = self.tabs[self.active].title();
+        let url = current_url
             .map(|url| url.origin().ascii_serialization())
             .unwrap_or_default();
         state.status = Answer::Working;
@@ -423,9 +422,31 @@ impl Preview {
             Answer::Ready(blocks) => Some(render_reply(blocks)),
         };
         let pending = matches!(state.status, Answer::Working);
+        #[cfg(windows)]
+        let browser = cx.entity();
         Some(
             div()
                 .id("selection-assistant")
+                .map(|panel| {
+                    #[cfg(windows)]
+                    let panel = panel.child(
+                        gpui::canvas(
+                            move |bounds, window, cx| {
+                                browser.update(cx, |app, _| {
+                                    if let Some(web) = app.web_mut() {
+                                        web.overlay(bounds, window.scale_factor());
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                    panel
+                })
                 .absolute()
                 .left(at.x)
                 .top(at.y)

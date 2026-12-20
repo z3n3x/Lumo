@@ -13,6 +13,8 @@ mod assistant_client;
 mod assistant_markdown;
 mod assistant_mode;
 mod chrome;
+#[cfg(windows)]
+mod compat;
 mod controls;
 mod diagnostics;
 #[cfg(all(windows, not(feature = "windows-angle")))]
@@ -23,7 +25,10 @@ mod gpu_surface;
 mod gpu_usage;
 mod icons;
 mod language;
+#[cfg(debug_assertions)]
+mod load_check;
 mod navigation;
+mod network;
 mod page_text;
 #[cfg(target_os = "windows")]
 mod resource_panel;
@@ -41,7 +46,7 @@ use std::{
     time::Duration,
 };
 
-use chrome::{FRAME, Tab, WORKSPACE_RADIUS};
+use chrome::{FRAME, Tab, WORKSPACE_INNER_RADIUS, WORKSPACE_RADIUS};
 use controls::{Control, Request, Requests};
 
 use address::{parse_address, resolve_address_bar};
@@ -107,6 +112,9 @@ impl PageEvents {
 
 impl WebViewDelegate for PageEvents {
     fn show_console_message(&self, page: WebView, level: servo::ConsoleLogLevel, message: String) {
+        if matches!(level, servo::ConsoleLogLevel::Error) {
+            network::report(false, 0, network::console_class(&message));
+        }
         if self.diagnostics
             && matches!(
                 level,
@@ -216,6 +224,7 @@ struct Preview {
     assistant_mode: assistant_mode::AssistantMode,
     assistant: assistant::Assistant,
     tab_scroll: gpui::ScrollHandle,
+    compact_tabs: bool,
     /// The Ctrl-Tab switcher, with the tab it would switch to.
     switcher: Option<usize>,
     /// Page pictures Servo finished taking, for tab thumbnails.
@@ -240,21 +249,7 @@ impl Preview {
     fn new(url: Url, frames: Frames, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (send, recv) = async_channel::bounded(1);
         let wakes = BrowserWake(send);
-        let builder = ServoBuilder::default();
-        #[cfg(all(windows, not(feature = "windows-angle")))]
-        let builder = {
-            let mut prefs = servo::Preferences::default();
-            driver::configure(&mut prefs);
-            builder.preferences(prefs)
-        };
-        let servo = builder
-            .opts(servo::Opts {
-                multiprocess: true,
-                hard_fail: false,
-                ..Default::default()
-            })
-            .event_loop_waker(Box::new(wakes.clone()))
-            .build();
+        let servo = build_servo(&wakes);
         let diagnostics = std::env::var_os("GPU_BROWSER_DIAGNOSTICS").is_some();
         if diagnostics {
             servo.setup_logging();
@@ -269,8 +264,17 @@ impl Preview {
             #[cfg(target_os = "macos")]
             Frames::Gpu(surface) => surface.clone(),
         };
+        #[cfg(windows)]
+        let web = compat::Embedded::new(window, &url, &wakes);
+        let initial = url.clone();
+        #[cfg(windows)]
+        let initial = if web.is_some() {
+            Url::parse("about:blank").unwrap()
+        } else {
+            initial
+        };
         let page = WebViewBuilder::new(&servo, surface.clone())
-            .url(url.clone())
+            .url(initial)
             .hidpi_scale_factor(euclid::Scale::new(scale))
             .delegate(events.clone())
             .build();
@@ -336,7 +340,11 @@ impl Preview {
             #[cfg(target_os = "windows")]
             _resource_task: Self::track_resource_usage(window, cx),
             composition: None,
-            tabs: vec![Tab::new(page.clone())],
+            tabs: vec![Tab {
+                #[cfg(windows)]
+                web,
+                ..Tab::new(page.clone())
+            }],
             active: 0,
             menu: Default::default(),
             assistant_open: false,
@@ -345,6 +353,7 @@ impl Preview {
             ),
             assistant: assistant::Assistant::new(window, cx),
             tab_scroll: gpui::ScrollHandle::new(),
+            compact_tabs: false,
             switcher: None,
             shots: Rc::default(),
             debug_tour: None,
@@ -363,6 +372,8 @@ impl Preview {
 
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.servo.spin_event_loop();
+        #[cfg(windows)]
+        self.sync_web(window, cx);
         self.invalidate_selection_assistant(cx);
         if self.assistant_open {
             self.sync_assistant_page(cx);
@@ -372,7 +383,7 @@ impl Preview {
         if self.events.crash_changed.replace(false) || load_changed {
             cx.notify();
         }
-        if navigated {
+        if navigated && !self.embedded() {
             if let Some(url) = self.page.url() {
                 self.address_bar
                     .update(cx, |bar, cx| bar.update_url(&url, window, cx));
@@ -383,7 +394,7 @@ impl Preview {
             window.set_window_title(&self.tabs[self.active].title());
             cx.notify();
         }
-        if loaded {
+        if loaded && !self.embedded() {
             self.run_probe();
             self.capture_thumbnail();
             cx.notify();
@@ -412,6 +423,10 @@ impl Preview {
         }
         if self.events.favicon_changed.replace(false) {
             for tab in &mut self.tabs {
+                #[cfg(windows)]
+                if tab.web.is_some() {
+                    continue;
+                }
                 tab.favicon = chrome::favicon(&tab.page);
             }
             cx.notify();
@@ -419,7 +434,7 @@ impl Preview {
         for (id, picture) in self.shots.take() {
             // Servo pictures whatever is on screen, so a picture only belongs
             // to the tab that is still in front when it arrives.
-            if id != self.page.id() {
+            if id != self.page.id() || self.embedded() {
                 continue;
             }
             self.picture_asked.set(None);
@@ -448,7 +463,7 @@ impl Preview {
         if self.assistant_open {
             self.sync_assistant_page(cx);
         }
-        if self.events.frame_ready.replace(false) {
+        if self.events.frame_ready.replace(false) && !self.embedded() {
             let started = std::time::Instant::now();
             self.page.paint();
             #[cfg(target_os = "macos")]
@@ -526,7 +541,20 @@ impl Preview {
         window.focus(&self.focus);
         self.page.set_focused(true);
         self.address_bar.update(cx, |bar, cx| bar.set_url(&url, cx));
-        self.page.load(url);
+        #[cfg(windows)]
+        {
+            let reuse = self.web_mut().is_some_and(|w| w.navigate(url.clone()));
+            if !reuse {
+                self.tabs[self.active].web = compat::Embedded::new(window, &url, &self.wakes);
+                if self.embedded() {
+                    self.page.load(Url::parse("about:blank").unwrap());
+                }
+            }
+            self.events.bump_document(self.page.id());
+        }
+        if !self.embedded() {
+            self.page.load(url);
+        }
         self.wakes.wake();
         cx.notify();
     }
@@ -545,8 +573,21 @@ impl Preview {
     /// takes the keyboard so one can be typed.
     fn new_tab(&mut self, url: Option<Url>, window: &mut Window, cx: &mut Context<Self>) {
         let blank = url.is_none();
-        let page = self.build_page(url.unwrap_or_else(home_url));
-        self.tabs.push(Tab::new(page));
+        let target = url.unwrap_or_else(home_url);
+        #[cfg(windows)]
+        let web = compat::Embedded::new(window, &target, &self.wakes);
+        #[cfg(windows)]
+        let target = if web.is_some() {
+            Url::parse("about:blank").unwrap()
+        } else {
+            target
+        };
+        let page = self.build_page(target);
+        self.tabs.push(Tab {
+            #[cfg(windows)]
+            web,
+            ..Tab::new(page)
+        });
         self.select_tab(self.tabs.len() - 1, window, cx);
         if blank {
             self.address_bar.update(cx, |bar, cx| bar.clear(cx));
@@ -559,6 +600,10 @@ impl Preview {
             return;
         }
         if index != self.active {
+            #[cfg(windows)]
+            if let Some(web) = self.web_mut() {
+                web.hide();
+            }
             self.control = None;
             self.selection_assistant = None;
             self.permission = None;
@@ -579,7 +624,7 @@ impl Preview {
         }
         window.focus(&self.focus);
         self.page.set_focused(true);
-        match self.page.url() {
+        match self.current_url() {
             Some(url) if url.scheme() != "about" => {
                 self.address_bar.update(cx, |bar, cx| bar.set_url(&url, cx))
             }
@@ -662,6 +707,11 @@ impl Preview {
 
     /// Asks Servo for a picture of the tab in front, for the switcher.
     fn capture_thumbnail(&self) {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            web.snapshot(&self.wakes);
+            return;
+        }
         self.picture_asked.set(Some(std::time::Instant::now()));
         // Make sure the pump runs again to check on it.
         let wakes = self.wakes.clone();
@@ -727,17 +777,17 @@ impl Preview {
             "r" if command => {
                 self.clear_page_crash();
                 diagnostics::record("reload", format_args!("view={:?}", self.page.id()));
-                self.page.reload();
+                self.reload();
                 self.wakes.wake();
             }
-            "[" if command && self.page.can_go_back() => {
+            "[" if command && self.can_go_back() => {
                 self.clear_page_crash();
-                self.page.go_back(1);
+                self.go_back();
                 self.wakes.wake();
             }
-            "]" if command && self.page.can_go_forward() => {
+            "]" if command && self.can_go_forward() => {
                 self.clear_page_crash();
-                self.page.go_forward(1);
+                self.go_forward();
                 self.wakes.wake();
             }
             digit
@@ -799,11 +849,9 @@ impl Preview {
             gpui::MouseButton::Navigate(direction) => {
                 if action == MouseButtonAction::Up {
                     match direction {
-                        gpui::NavigationDirection::Back if self.page.can_go_back() => {
-                            self.page.go_back(1)
-                        }
-                        gpui::NavigationDirection::Forward if self.page.can_go_forward() => {
-                            self.page.go_forward(1)
+                        gpui::NavigationDirection::Back if self.can_go_back() => self.go_back(),
+                        gpui::NavigationDirection::Forward if self.can_go_forward() => {
+                            self.go_forward()
                         }
                         _ => return,
                     };
@@ -1014,7 +1062,22 @@ impl Render for Preview {
         let has_frame = self.frame.is_some();
         let surface = canvas(
             move |bounds, window, cx| {
-                entity.update(cx, |this, _| this.resize(bounds, window.scale_factor()));
+                entity.update(cx, |this, _| {
+                    #[cfg(windows)]
+                    {
+                        let docked = this.assistant_open;
+                        let covered = this.switcher.is_some();
+                        let menu = this.menu.open || this.selection_assistant.is_some();
+                        let assistant = this.assistant_mode.enabled();
+                        if let Some(web) = this.web_mut() {
+                            web.set_assistant(assistant);
+                            web.place(bounds, window.scale_factor(), docked, covered, menu);
+                            this.bounds = bounds;
+                            return;
+                        }
+                    }
+                    this.resize(bounds, window.scale_factor());
+                });
             },
             move |bounds, _, window, cx| {
                 #[cfg(target_os = "macos")]
@@ -1031,22 +1094,33 @@ impl Render for Preview {
         .absolute()
         .size_full();
 
+        // The workspace's overflow clip is rectangular. Round the frame image
+        // itself, and leave its assistant-side edge square when docked.
+        let right_radius = if self.assistant_open {
+            px(0.)
+        } else {
+            WORKSPACE_INNER_RADIUS
+        };
         let page = div()
             .id("servo-page")
             .track_focus(&self.focus)
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(chrome::panel_bg())
             .text_color(chrome::ink())
             .child(surface)
-            .when_some(self.frame.clone(), |view, frame| {
-                view.child(
-                    img(ImageSource::Render(frame))
-                        .size_full()
-                        .object_fit(ObjectFit::Fill),
-                )
-            })
+            .when_some(
+                self.frame.clone().filter(|_| !self.embedded()),
+                |view, frame| {
+                    view.child(
+                        img(ImageSource::Render(frame))
+                            .size_full()
+                            .rounded_bl(WORKSPACE_INNER_RADIUS)
+                            .rounded_br(right_radius)
+                            .object_fit(ObjectFit::Fill),
+                    )
+                },
+            )
             .when(self.page_crashed(), |view| {
                 view.child(
                     div()
@@ -1061,29 +1135,29 @@ impl Render for Preview {
                         )),
                 )
             })
-            .when(!has_frame && !self.page_crashed(), |view| {
-                view.child(
-                    div()
-                        .p_4()
-                        .text_color(chrome::muted())
-                        .child(crate::language::translate("Запуск Servo…")),
-                )
-            })
             .when(
-                !self.page_crashed() && self.page.load_status() != LoadStatus::Complete,
+                !self.embedded() && !has_frame && !self.page_crashed(),
                 |view| {
                     view.child(
                         div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(2.))
-                            .rounded_full()
-                            .bg(chrome::accent()),
+                            .p_4()
+                            .text_color(chrome::muted())
+                            .child(crate::language::translate("Запуск Servo…")),
                     )
                 },
             )
+            .when(!self.page_crashed() && self.is_loading(), |view| {
+                view.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(chrome::accent()),
+                )
+            })
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
                 this.input(InputEvent::MouseMove(MouseMoveEvent::new(
                     this.point(event.position).into(),
@@ -1249,6 +1323,28 @@ impl Render for Preview {
     }
 }
 
+fn build_servo(wakes: &BrowserWake) -> Servo {
+    network::install();
+    let mut prefs = servo::Preferences::default();
+    // Sites use IntersectionObserver to initialize and lazy-load visible content.
+    prefs.dom_intersection_observer_enabled = true;
+    #[cfg(all(windows, not(feature = "windows-angle")))]
+    driver::configure(&mut prefs);
+    // A/B test the JavaScript engine without changing default behavior.
+    let no_jit = std::env::var_os("LUMO_DIAG_NO_JIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    prefs.js_disable_jit = no_jit;
+    diagnostics::record("js_engine", format_args!("jit_disabled={no_jit}"));
+    ServoBuilder::default()
+        .preferences(prefs)
+        .opts(servo::Opts {
+            multiprocess: true,
+            hard_fail: false,
+            ..Default::default()
+        })
+        .event_loop_waker(Box::new(wakes.clone()))
+        .build()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let address = args.next();
@@ -1286,7 +1382,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(windows)]
         resource_usage::watch_browser_exit();
         servo::run_content_process(token);
+        diagnostics::record(
+            "content_exit",
+            format_args!("reason=returned code=0x00000000"),
+        );
         return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    if address.as_deref() == Some("--check-load") {
+        return load_check::run(parse_address(&args.next().ok_or("missing URL")?)?);
+    }
+    #[cfg(all(debug_assertions, windows))]
+    if address.as_deref() == Some("--check-compat") {
+        let url = parse_address(&args.next().ok_or("missing URL")?)?;
+        let more = args.map(|s| parse_address(&s)).collect::<Result<_, _>>()?;
+        return run_browser(url, more, true);
     }
     let url = match address {
         Some(address) if address == "--demo" => demo_url(),
@@ -1296,6 +1406,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Further addresses open as more tabs.
     let more: Vec<Url> = args.map(|a| parse_address(&a)).collect::<Result<_, _>>()?;
 
+    run_browser(url, more, false)
+}
+
+fn run_browser(url: Url, more: Vec<Url>, check: bool) -> Result<(), Box<dyn std::error::Error>> {
     Application::new()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {
@@ -1336,6 +1450,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let result = cx.open_window(
                 WindowOptions {
+                    show: !check,
+                    focus: !check,
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Lumo".into()),
@@ -1348,7 +1464,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 move |window, cx| {
                     cx.new(|cx| {
-                        let mut preview = Preview::new(url, frames, window, cx);
+                        let mut preview = Preview::new(
+                            if check { home_url() } else { url.clone() },
+                            frames,
+                            window,
+                            cx,
+                        );
+                        if check {
+                            preview.navigate(url.as_str(), window, cx);
+                        }
                         for url in more {
                             preview.new_tab(Some(url), window, cx);
                         }
@@ -1361,8 +1485,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             );
             match result {
-                Ok(_) => {
+                Ok(_host) => {
                     diagnostics::record("window_ready", format_args!("main=true"));
+                    #[cfg(all(windows, debug_assertions))]
+                    if check {
+                        load_check::observe(_host, cx);
+                        return;
+                    }
                     cx.activate(true);
                 }
                 Err(error) => {
@@ -1372,6 +1501,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         });
-    diagnostics::record("app_exit", format_args!(""));
+    diagnostics::record("app_exit", format_args!("reason=returned code=0x00000000"));
     Ok(())
+}
+
+impl Preview {
+    fn embedded(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.web().is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    fn current_url(&self) -> Option<Url> {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            return Some(web.url.clone());
+        }
+        self.page.url()
+    }
+    fn is_loading(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            return web.loading();
+        }
+        self.page.load_status() != LoadStatus::Complete
+    }
+    fn can_go_back(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            return web.view.can_go_back().unwrap_or(false);
+        }
+        self.page.can_go_back()
+    }
+    fn can_go_forward(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            return web.view.can_go_forward().unwrap_or(false);
+        }
+        self.page.can_go_forward()
+    }
+    fn go_back(&self) {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            let _ = web.view.go_back();
+            return;
+        }
+        self.page.go_back(1);
+    }
+    fn go_forward(&self) {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            let _ = web.view.go_forward();
+            return;
+        }
+        self.page.go_forward(1);
+    }
+    fn reload(&self) {
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            let _ = web.view.reload();
+            return;
+        }
+        self.page.reload();
+    }
 }

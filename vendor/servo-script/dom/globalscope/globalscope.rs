@@ -2475,6 +2475,9 @@ impl GlobalScope {
         error_info: ErrorInfo,
         value: HandleValue,
     ) {
+        if matches!(self.get_url().scheme(), "http" | "https") {
+            crate::navigation_diagnostics::script_error(self.webview_id(), false);
+        }
         self.send_to_embedder(EmbedderMsg::ShowConsoleApiMessage(
             self.webview_id(),
             ConsoleLogLevel::Error,

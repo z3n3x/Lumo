@@ -515,6 +515,9 @@ pub(crate) fn notify_about_rejected_promises(cx: &mut JSContext, global: &Global
                 // p.[[PromiseResult]] to a developer console.
                 if not_canceled {
                     let global = target.global();
+                    if matches!(global.get_url().scheme(), "http" | "https") {
+                        crate::navigation_diagnostics::script_error(global.webview_id(), true);
+                    }
                     let reason_string = run_a_script::<DomTypeHolder, _, _>(
                         cx,
                         &global,

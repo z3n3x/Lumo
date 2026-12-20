@@ -86,6 +86,8 @@ impl Preview {
             Ok(n) => language::decimal(format!("{:.1} {}", n as f64 / 1024., tr("КБ"))),
             Err(_) => "—".to_string(),
         };
+        #[cfg(windows)]
+        let browser = cx.entity();
         let mut menu = div()
             .id("browser-settings")
             .absolute()
@@ -111,6 +113,25 @@ impl Preview {
                     },
                 )),
             );
+        #[cfg(windows)]
+        {
+            menu = menu.child(
+                gpui::canvas(
+                    move |bounds, window, cx| {
+                        browser.update(cx, |app, _| {
+                            if let Some(web) = app.web_mut() {
+                                web.overlay(bounds, window.scale_factor());
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        }
         if self.menu.languages {
             for (i, (code, name)) in LANGUAGES.into_iter().enumerate() {
                 menu = menu.child(row(code, name, if index == i { "✓" } else { "" }).on_click(

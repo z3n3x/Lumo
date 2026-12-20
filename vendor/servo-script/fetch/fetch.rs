@@ -133,12 +133,8 @@ impl FetchGroup {
                 request: request_object.map(Dom::from_ref),
             },
         );
-        fetch_async(
-            &self.core_resource_thread,
-            request,
-            None,
-            listener.into_callback(),
-        );
+        let callback = crate::navigation_diagnostics::watch_resource(&request, listener.into_callback());
+        fetch_async(&self.core_resource_thread, request, None, callback);
     }
 
     pub(crate) fn deferred_fetches(&self) -> Vec<QueuedDeferredFetchRecord> {

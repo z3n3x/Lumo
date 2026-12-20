@@ -1,0 +1,719 @@
+//! WebView2 is a child of the main GPUI window. A tab owns its controller.
+//! COM callbacks only enqueue changes. GPUI drains them outside the callback.
+use crate::{BrowserWake, Preview, diagnostics};
+use gpui::{Bounds, Context, Pixels, Window};
+use servo::EventLoopWaker;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use url::Url;
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, HistoryChangedEventHandler,
+    Microsoft::Web::WebView2::Win32::*, SourceChangedEventHandler,
+};
+use wry::{
+    PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
+    WebViewExtWindows,
+    dpi::{PhysicalPosition, PhysicalSize},
+};
+
+pub fn allowed(url: &Url) -> bool {
+    matches!(url.scheme(), "https" | "http")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+pub enum Action {
+    Selection(String, i32, i32),
+    Tab(Url),
+    Key(u32, bool),
+}
+
+#[derive(Default)]
+struct Events {
+    icon: RefCell<Option<image::RgbaImage>>,
+    thumbnail: RefCell<Option<image::RgbaImage>>,
+    need_thumbnail: Cell<bool>,
+    revision: Cell<u64>,
+    assistant: Cell<bool>,
+    changed: Cell<bool>,
+    started: Cell<bool>,
+    loading: Cell<bool>,
+    title: RefCell<String>,
+    actions: RefCell<Vec<Action>>,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Layout {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: i32,
+    docked: bool,
+}
+impl Layout {
+    fn new(b: Bounds<Pixels>, scale: f32, docked: bool) -> Self {
+        let pixel = |n: Pixels| (f32::from(n) * scale).round() as i32;
+        let x = pixel(b.origin.x);
+        let y = pixel(b.origin.y);
+        Self {
+            x,
+            y,
+            w: pixel(b.origin.x + b.size.width) - x,
+            h: pixel(b.origin.y + b.size.height) - y,
+            r: pixel(crate::chrome::WORKSPACE_INNER_RADIUS),
+            docked,
+        }
+    }
+    fn rect(self) -> Rect {
+        Rect {
+            position: PhysicalPosition::new(self.x, self.y).into(),
+            size: PhysicalSize::new(self.w as u32, self.h as u32).into(),
+        }
+    }
+}
+
+pub struct Embedded {
+    pub view: WebView,
+    pub url: Url,
+    events: Rc<Events>,
+    layout: Option<Layout>,
+    shown: bool,
+    cutout: Option<(i32, i32, i32, i32)>,
+}
+
+impl Embedded {
+    pub fn new(window: &Window, url: &Url, wakes: &BrowserWake) -> Option<Self> {
+        if !allowed(url) || std::env::var_os("LUMO_SERVO_ONLY").is_some() {
+            return None;
+        }
+        match Self::build(window, url, wakes) {
+            Ok(web) => Some(web),
+            Err(_) => {
+                diagnostics::record("webview2", format_args!("init_failed=true fallback=servo"));
+                None
+            }
+        }
+    }
+    fn build(
+        window: &Window,
+        url: &Url,
+        wakes: &BrowserWake,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("no profile")?)
+            .join("Lumo")
+            .join("WebView2");
+        std::fs::create_dir_all(&dir)?;
+        let mut context = WebContext::new(Some(dir));
+        let events = Rc::new(Events::default());
+        events.loading.set(true);
+        let update = {
+            let events = events.clone();
+            let wakes = wakes.clone();
+            move || {
+                events.changed.set(true);
+                wakes.wake();
+            }
+        };
+        let view = WebViewBuilder::new_with_web_context(&mut context)
+            // Keep the runtime's security defaults, including SmartScreen.
+            .with_additional_browser_args("")
+            .with_visible(false)
+            .with_focused(false)
+            .with_background_color((30, 32, 32, 255))
+            .with_navigation_handler(|target| Url::parse(&target).is_ok_and(|u| allowed(&u)))
+            .with_download_started_handler(|_, _| false)
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_document_title_changed_handler({
+                let events = events.clone();
+                let update = update.clone();
+                move |title| {
+                    events.title.replace(title.chars().take(512).collect());
+                    update();
+                }
+            })
+            .with_on_page_load_handler({
+                let events = events.clone();
+                let update = update.clone();
+                move |event, _| {
+                    let started = matches!(event, PageLoadEvent::Started);
+                    events.loading.set(started);
+                    if started {
+                        events.started.set(true);
+                        events.revision.set(events.revision.get().wrapping_add(1));
+                        events.icon.take();
+                        events.thumbnail.take();
+                    }
+                    events.need_thumbnail.set(!started);
+                    update();
+                }
+            })
+            .build_as_child(window)?;
+        observe_navigation(&view);
+        // The handlers live with the controller. Neither owns a WebView reference.
+        unsafe {
+            let mut token = 0;
+            use windows_core::Interface;
+            if let (Ok(wv), Ok(env)) = (
+                view.webview().cast::<ICoreWebView2_11>(),
+                view.environment().cast::<ICoreWebView2Environment9>(),
+            ) {
+                let state = events.clone();
+                let wake = update.clone();
+                let _ = wv.add_ContextMenuRequested(
+                    &webview2_com::ContextMenuRequestedEventHandler::create(Box::new(
+                        move |_, args| {
+                            let Some(args) = args else { return Ok(()) };
+                            if !state.assistant.get() {
+                                return Ok(());
+                            }
+                            let target = args.ContextMenuTarget()?;
+                            let mut selected = windows_core::BOOL::default();
+                            let mut editable = windows_core::BOOL::default();
+                            target.HasSelection(&mut selected)?;
+                            target.IsEditable(&mut editable)?;
+                            if !selected.as_bool() || editable.as_bool() {
+                                return Ok(());
+                            }
+                            let mut at = windows::Win32::Foundation::POINT::default();
+                            args.Location(&mut at)?;
+                            let label = windows_core::HSTRING::from(crate::language::translate(
+                                "Спросить ассистента",
+                            ));
+                            let item = env.CreateContextMenuItem(
+                                &label,
+                                None,
+                                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                            )?;
+                            let state = state.clone();
+                            let wake = wake.clone();
+                            let mut raw = windows_core::PWSTR::null();
+                            target.SelectionText(&mut raw)?;
+                            let text: String = webview2_com::take_pwstr(raw)
+                                .trim()
+                                .chars()
+                                .take(4000)
+                                .collect();
+                            if text.is_empty() {
+                                return Ok(());
+                            }
+                            let mut id = 0;
+                            item.add_CustomItemSelected(
+                                &webview2_com::CustomItemSelectedEventHandler::create(Box::new(
+                                    move |_, _| {
+                                        state.actions.borrow_mut().push(Action::Selection(
+                                            text.clone(),
+                                            at.x,
+                                            at.y,
+                                        ));
+                                        wake();
+                                        Ok(())
+                                    },
+                                )),
+                                &mut id,
+                            )?;
+                            args.MenuItems()?.InsertValueAtIndex(0, &item)?;
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                );
+            }
+            if let Ok(wv) = view.webview().cast::<ICoreWebView2_15>() {
+                let state = events.clone();
+                let wake = update.clone();
+                let _ = wv.add_FaviconChanged(
+                    &webview2_com::FaviconChangedEventHandler::create(Box::new(
+                        move |sender, _| {
+                            if let Some(sender) = sender {
+                                let state = state.clone();
+                                let wake = wake.clone();
+                                let revision = state.revision.get();
+                                let _ = sender.cast::<ICoreWebView2_15>()?.GetFavicon(
+                                    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+                                    &webview2_com::GetFaviconCompletedHandler::create(Box::new(
+                                        move |result, stream| {
+                                            if result.is_ok()
+                                                && state.revision.get() == revision
+                                                && let Some(stream) = stream
+                                            {
+                                                state.icon.replace(png(&stream, 1024));
+                                                wake();
+                                            }
+                                            Ok(())
+                                        },
+                                    )),
+                                );
+                            }
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                );
+            }
+            let popup = events.clone();
+            let wake = update.clone();
+            view.webview().add_NewWindowRequested(
+                &webview2_com::NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut user = windows_core::BOOL::default();
+                        args.IsUserInitiated(&mut user)?;
+                        if user.as_bool() {
+                            let mut uri = windows_core::PWSTR::null();
+                            args.Uri(&mut uri)?;
+                            if let Ok(url) = Url::parse(&webview2_com::take_pwstr(uri))
+                                && allowed(&url)
+                            {
+                                popup.actions.borrow_mut().push(Action::Tab(url));
+                                wake();
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let source = update.clone();
+            view.webview().add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |_, _| {
+                    source();
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let history = update.clone();
+            view.webview().add_HistoryChanged(
+                &HistoryChangedEventHandler::create(Box::new(move |_, _| {
+                    history();
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let state = events.clone();
+            view.controller().add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        GetKeyState, VK_CONTROL, VK_SHIFT,
+                    };
+                    if let Some(args) = args {
+                        let mut key = 0;
+                        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                        args.KeyEventKind(&mut kind)?;
+                        args.VirtualKey(&mut key)?;
+                        if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                            && GetKeyState(VK_CONTROL.0 as i32) < 0
+                            && matches!(key, 9 | 49..=57 | 76 | 84 | 87)
+                        {
+                            args.SetHandled(true)?;
+                            state
+                                .actions
+                                .borrow_mut()
+                                .push(Action::Key(key, GetKeyState(VK_SHIFT.0 as i32) < 0));
+                            update();
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        view.load_url(url.as_str())?;
+        diagnostics::record("tab_engine", format_args!("engine=webview2"));
+        Ok(Self {
+            view,
+            url: url.clone(),
+            events,
+            layout: None,
+            shown: false,
+            cutout: None,
+        })
+    }
+    pub fn title(&self) -> String {
+        let title = self.events.title.borrow();
+        if title.trim().is_empty() {
+            self.url.host_str().unwrap_or_default().to_owned()
+        } else {
+            title.clone()
+        }
+    }
+    pub fn set_assistant(&self, on: bool) {
+        self.events.assistant.set(on);
+    }
+    pub fn loading(&self) -> bool {
+        self.events.loading.get()
+    }
+    pub fn navigate(&mut self, url: Url) -> bool {
+        if !allowed(&url) || self.view.load_url(url.as_str()).is_err() {
+            return false;
+        }
+        self.events.loading.set(true);
+        self.events.title.borrow_mut().clear();
+        self.url = url;
+        true
+    }
+    pub fn snapshot(&self, wakes: &BrowserWake) {
+        if !self.shown || self.loading() {
+            return;
+        }
+        let state = self.events.clone();
+        let revision = state.revision.get();
+        let wakes = wakes.clone();
+        // WebView2 renders into memory. No desktop or other window is sampled.
+        unsafe {
+            let Some(stream) = windows::Win32::UI::Shell::SHCreateMemStream(None) else {
+                return;
+            };
+            let output = stream.clone();
+            let _ = self.view.webview().CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &webview2_com::CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                    if result.is_ok() && state.revision.get() == revision {
+                        state.thumbnail.replace(png(&output, 8192));
+                        state.changed.set(true);
+                        wakes.wake();
+                    }
+                    Ok(())
+                })),
+            );
+        }
+    }
+    pub fn hide(&mut self) {
+        if self.shown {
+            let _ = self.view.set_visible(false);
+            self.shown = false;
+        }
+    }
+    pub fn place(
+        &mut self,
+        b: Bounds<Pixels>,
+        scale: f32,
+        docked: bool,
+        covered: bool,
+        overlay: bool,
+    ) {
+        let next = Layout::new(b, scale, docked);
+        if next.w < 1 || next.h < 1 || covered {
+            self.hide();
+            return;
+        }
+        if self.layout != Some(next) {
+            if self.view.set_bounds(next.rect()).is_err() {
+                self.hide();
+                return;
+            }
+            self.layout = Some(next);
+            self.clip(None);
+        } else if !overlay && self.cutout.is_some() {
+            self.clip(None);
+        }
+        if !self.shown {
+            self.shown = self.view.set_visible(true).is_ok();
+        }
+    }
+    pub fn overlay(&mut self, b: Bounds<Pixels>, scale: f32) {
+        if let Some(l) = self.layout {
+            let m = Layout::new(b, scale, false);
+            let cut = (m.x - l.x, m.y - l.y, m.x + m.w - l.x, m.y + m.h - l.y);
+            if self.cutout != Some(cut) {
+                self.clip(Some(cut));
+            }
+        }
+    }
+    fn clip(&mut self, cut: Option<(i32, i32, i32, i32)>) {
+        use windows::Win32::Graphics::Gdi::*;
+        let Some(Layout {
+            w, h, r, docked, ..
+        }) = self.layout
+        else {
+            return;
+        };
+        // GPUI overlays cannot draw over an HWND. Exclude only the measured
+        // overlay rectangle. Windows takes ownership of a successful region.
+        unsafe {
+            let region = CreateRoundRectRgn(0, -r, w + 1, h + 1, 2 * r, 2 * r);
+            if region.is_invalid() {
+                return;
+            }
+            let combine = |part: HRGN, op| {
+                if !part.is_invalid() {
+                    let _ = CombineRgn(Some(region), Some(region), Some(part), op);
+                    let _ = DeleteObject(part.into());
+                }
+            };
+            if docked {
+                combine(CreateRectRgn(w / 2, 0, w, h), RGN_OR);
+            }
+            if let Some((x, y, right, bottom)) = cut {
+                combine(CreateRectRgn(x, y, right, bottom), RGN_DIFF);
+            }
+            if SetWindowRgn(self.view.hwnd(), Some(region), true) == 0 {
+                let _ = DeleteObject(region.into());
+            } else {
+                self.cutout = cut;
+            }
+        }
+    }
+}
+fn observe_navigation(view: &WebView) {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::ICoreWebView2NavigationCompletedEventArgs2,
+        NavigationCompletedEventHandler,
+    };
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+    let handler = NavigationCompletedEventHandler::create(Box::new(|_, args| {
+        if let Some(args) = args {
+            let mut success = windows_core::BOOL::default();
+            let mut status = 0;
+            let mut error = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+            // Read scalar results on WebView2's own STA callback thread.
+            unsafe {
+                args.IsSuccess(&mut success)?;
+                if !success.as_bool() {
+                    let _ = args.WebErrorStatus(&mut error);
+                }
+                if let Ok(extra) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                    let _ = extra.HttpStatusCode(&mut status);
+                }
+            }
+            diagnostics::record(
+                "compat_navigation",
+                format_args!(
+                    "status={status} success={} error={}",
+                    success.as_bool(),
+                    error.0
+                ),
+            );
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    // Subresource HTTP failures can be hidden by a successful document.
+    // Only record the status class. Throttle repeats like Servo diagnostics.
+    if let Ok(core) = view.webview().cast::<ICoreWebView2_2>() {
+        let observer =
+            webview2_com::WebResourceResponseReceivedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    let mut status = 0;
+                    unsafe {
+                        if let Ok(response) = args.Response() {
+                            let _ = response.StatusCode(&mut status);
+                        }
+                    }
+                    if (400..600).contains(&status) {
+                        crate::network::report(false, status as u16, "webview2_response");
+                    }
+                }
+                Ok(())
+            }));
+        unsafe {
+            let _ = core.add_WebResourceResponseReceived(&observer, &mut token);
+        }
+    }
+    // The handler has no back-reference to the control and lives with it.
+    if unsafe { view.webview().add_NavigationCompleted(&handler, &mut token) }.is_err() {
+        diagnostics::record("compat_observer", format_args!("installed=false"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn physical_edges_stay_aligned_at_fractional_scale() {
+        use gpui::{point, px, size};
+        let b = Bounds::new(point(px(5.), px(84.)), size(px(1180.), px(660.)));
+        let l = Layout::new(b, 1.5, true);
+        assert_eq!((l.x, l.y, l.x + l.w, l.y + l.h), (8, 126, 1778, 1116));
+        assert!(l.docked);
+    }
+    #[test]
+    fn only_web_pages_without_credentials() {
+        for s in [
+            "file:///C:/",
+            "data:text/html,hello",
+            "javascript:alert(1)",
+            "https://login:secret@example.org/",
+            "about:blank",
+        ] {
+            assert!(!allowed(&Url::parse(s).unwrap()));
+        }
+        assert!(allowed(&Url::parse("https://example.org/path").unwrap()));
+    }
+}
+impl Preview {
+    pub fn sync_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut actions = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(web) = tab.web.as_mut() else {
+                continue;
+            };
+            if !web.events.changed.replace(false) {
+                continue;
+            }
+            let old = web.url.clone();
+            if let Ok(raw) = web.view.url()
+                && let Ok(url) = Url::parse(&raw)
+                && allowed(&url)
+            {
+                web.url = url;
+            }
+            let started = web.events.started.replace(false);
+            if started || web.url != old {
+                self.events.bump_document(tab.page.id());
+            }
+            if started {
+                tab.favicon = None;
+                tab.thumbnail = None;
+            }
+            if let Some(img) = web.events.icon.take() {
+                tab.favicon = Some(crate::chrome::render_image(img, 32));
+            }
+            if let Some(img) = web.events.thumbnail.take() {
+                if let Some(old) = tab.thumbnail.replace(crate::chrome::render_image(img, 360)) {
+                    let _ = window.drop_image(old);
+                }
+            }
+            if web.events.need_thumbnail.replace(false) && i == self.active {
+                web.snapshot(&self.wakes);
+            }
+            let queued = web.events.actions.take();
+            if i == self.active {
+                if web.url != old {
+                    self.address_bar
+                        .update(cx, |bar, cx| bar.update_url(&web.url, window, cx));
+                }
+                actions = queued;
+                window.set_window_title(&web.title());
+            }
+            cx.notify();
+        }
+        for action in actions {
+            let n = self.tabs.len();
+            match action {
+                Action::Selection(text, x, y) => {
+                    if let Some(web) = self.web() {
+                        let _ = web.view.focus_parent();
+                    }
+                    let scale = window.scale_factor();
+                    let at = self.bounds.origin
+                        + gpui::point(gpui::px(x as f32 / scale), gpui::px(y as f32 / scale));
+                    self.open_selection_assistant(text, at, window, cx);
+                }
+                Action::Tab(url) => self.new_tab(Some(url), window, cx),
+                Action::Key(9, shift) => self.select_tab(
+                    (self.active + if shift { n - 1 } else { 1 }) % n,
+                    window,
+                    cx,
+                ),
+                Action::Key(76, _) => {
+                    if let Some(web) = self.web() {
+                        let _ = web.view.focus_parent();
+                    }
+                    self.focus_address(window, cx)
+                }
+                Action::Key(84, _) => {
+                    if let Some(web) = self.web() {
+                        let _ = web.view.focus_parent();
+                    }
+                    self.new_tab(None, window, cx)
+                }
+                Action::Key(87, _) => self.close_tab(self.active, window, cx),
+                Action::Key(k, _) if (49..=57).contains(&k) => self.select_tab(
+                    if k == 57 {
+                        n - 1
+                    } else {
+                        (k as usize - 49).min(n - 1)
+                    },
+                    window,
+                    cx,
+                ),
+                _ => {}
+            }
+        }
+    }
+    pub fn web(&self) -> Option<&Embedded> {
+        self.tabs.get(self.active)?.web.as_ref()
+    }
+    pub fn web_mut(&mut self) -> Option<&mut Embedded> {
+        self.tabs.get_mut(self.active)?.web.as_mut()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Embedded {
+    pub fn check_layout(&self, index: usize) {
+        let actual = self.view.bounds().ok();
+        let matches = self.layout.is_some_and(|l| {
+            actual.is_some_and(|r| {
+                r.position.to_physical::<i32>(1.) == PhysicalPosition::new(l.x, l.y)
+                    && r.size.to_physical::<u32>(1.) == PhysicalSize::new(l.w as u32, l.h as u32)
+            })
+        });
+        let intact = self.layout.is_some_and(|layout| {
+            use windows::Win32::Graphics::Gdi::*;
+            // Read the actual Win32 clip on this WebView, including changes
+            // applied by the runtime after GPUI layout.
+            unsafe {
+                let r = CreateRectRgn(0, 0, 0, 0);
+                if r.is_invalid() {
+                    return false;
+                }
+                let ok = GetWindowRgn(self.view.hwnd(), r).0 != 0
+                    && [
+                        1,
+                        layout.w / 4,
+                        layout.w / 2,
+                        layout.w * 3 / 4,
+                        layout.w - 2,
+                    ]
+                    .into_iter()
+                    .all(|x| {
+                        [1, layout.h / 2, layout.h - 10].into_iter().all(|y| {
+                            let excluded = self
+                                .cutout
+                                .is_some_and(|(a, b, c, d)| x >= a && x < c && y >= b && y < d);
+                            PtInRegion(r, x, y).as_bool() != excluded
+                        })
+                    });
+                let _ = DeleteObject(r.into());
+                ok
+            }
+        });
+        eprintln!(
+            "layout tab={index} shown={} match={matches} intact={intact} clip={:?} expected={:?} actual={actual:?}",
+            self.shown, self.cutout, self.layout
+        );
+    }
+}
+
+fn png(stream: &windows::Win32::System::Com::IStream, limit: u32) -> Option<image::RgbaImage> {
+    use windows::Win32::System::Com::{STREAM_SEEK_END, STREAM_SEEK_SET};
+    let mut len = 0;
+    // Read only bounded WebView2-generated PNG streams on their COM thread.
+    let bytes = unsafe {
+        stream.Seek(0, STREAM_SEEK_END, Some(&mut len)).ok()?;
+        if len == 0 || len > 32 * 1024 * 1024 {
+            return None;
+        }
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut bytes = vec![0u8; len as usize];
+        let mut count = 0;
+        stream
+            .Read(bytes.as_mut_ptr().cast(), len as u32, Some(&mut count))
+            .ok()
+            .ok()?;
+        bytes.truncate(count as usize);
+        bytes
+    };
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(limit);
+    limits.max_image_height = Some(limit);
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
+}

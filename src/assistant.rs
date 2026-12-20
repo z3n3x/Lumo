@@ -14,7 +14,7 @@ use gpui::{
     Window, div, prelude::*, px, rgb,
 };
 use serde_json::json;
-use servo::{EventLoopWaker, JSValue, LoadStatus, WebViewId};
+use servo::{EventLoopWaker, JSValue, WebViewId};
 use url::Url;
 
 use crate::{
@@ -223,7 +223,7 @@ impl Preview {
     }
 
     fn page_scope(&self) -> Option<PageScope> {
-        let url = self.page.url()?;
+        let url = self.current_url()?;
         if !matches!(url.scheme(), "http" | "https") && url != demo_url() {
             return None;
         }
@@ -264,7 +264,7 @@ impl Preview {
             cx.notify();
             return;
         };
-        if self.page.load_status() != LoadStatus::Complete || self.page_crashed() {
+        if self.is_loading() || self.page_crashed() {
             self.assistant.error =
                 Some(tr("Дождитесь загрузки страницы или обновите вкладку.").into());
             cx.notify();
@@ -285,7 +285,7 @@ impl Preview {
             .map(|turn| (turn.question.clone(), turn.answer.clone()))
             .collect();
         let generation = self.assistant.generation;
-        let title = self.page.page_title().unwrap_or_default();
+        let title = self.tabs[self.active].title();
         // The model needs the source site, not URL credentials, paths, query
         // strings, fragments, or an entire demo data URL.
         let site = if scope.url.scheme() == "data" {
@@ -295,12 +295,30 @@ impl Preview {
         };
 
         let (send, receive) = async_channel::bounded(1);
-        self.page.evaluate_javascript(PAGE_EXCERPT, move |result| {
-            let _ = send.try_send(match result {
-                Ok(JSValue::String(text)) if !text.trim().is_empty() => Ok(text),
-                _ => Err(tr("Не удалось получить видимый текст этой страницы.").to_owned()),
+        #[cfg(windows)]
+        if let Some(web) = self.web() {
+            let tx = send.clone();
+            let _ = web
+                .view
+                .evaluate_script_with_callback(PAGE_EXCERPT, move |s| {
+                    let _ = tx.try_send(
+                        serde_json::from_str::<String>(&s)
+                            .ok()
+                            .filter(|text| !text.trim().is_empty())
+                            .ok_or_else(|| {
+                                tr("Не удалось получить видимый текст этой страницы.").to_owned()
+                            }),
+                    );
+                });
+        }
+        if !self.embedded() {
+            self.page.evaluate_javascript(PAGE_EXCERPT, move |result| {
+                let _ = send.try_send(match result {
+                    Ok(JSValue::String(text)) if !text.trim().is_empty() => Ok(text),
+                    _ => Err(tr("Не удалось получить видимый текст этой страницы.").to_owned()),
+                });
             });
-        });
+        }
         self.wakes.wake();
         self.assistant.pending = true;
         self.assistant.history_scroll.scroll_to_bottom();
@@ -679,7 +697,6 @@ impl Preview {
             .min_h_0()
             .gap(px(10.))
             .p(px(PANEL_PAD))
-            .bg(crate::chrome::panel_bg())
             .text_color(rgb(0xe0e4e4))
             .text_size(px(13.))
             .border_l_1()
@@ -693,6 +710,7 @@ impl Preview {
             .h_full()
             .w(px(330.))
             .max_w(gpui::relative(0.48))
+            .rounded_br(crate::chrome::WORKSPACE_INNER_RADIUS)
             .overflow_hidden()
             .bg(crate::chrome::panel_bg())
             .child(

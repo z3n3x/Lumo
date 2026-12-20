@@ -10,7 +10,7 @@ use std::{sync::Arc, time::Duration};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, ImageSource, ObjectFit, Pixels, RenderImage,
-    Rgba, Stateful, div, img, point, prelude::*, px, rgba,
+    Rgba, Stateful, canvas, div, img, point, prelude::*, px, rgba,
 };
 use servo::{EventLoopWaker, WebView};
 
@@ -19,6 +19,17 @@ use crate::{Preview, icons::icon};
 /// The workspace has one border around the toolbar and viewport.
 pub const FRAME: Pixels = px(4.);
 pub const WORKSPACE_RADIUS: Pixels = px(8.);
+// Inset by the 1 px workspace border.
+pub const WORKSPACE_INNER_RADIUS: Pixels = px(7.);
+const TAB_MIN_WIDTH: Pixels = px(120.);
+const TAB_MAX_WIDTH: Pixels = px(200.);
+const TAB_COMPACT_WIDTH: Pixels = px(50.);
+const TAB_GAP: Pixels = px(2.);
+const TAB_DRAG_MIN_WIDTH: Pixels = px(26.);
+
+fn tab_strip_width(tab_count: usize, tab_width: Pixels) -> Pixels {
+    tab_width * tab_count as f32 + TAB_GAP * tab_count.saturating_sub(1) as f32
+}
 /// Where macOS draws the traffic lights (inside the top row).
 pub const TRAFFIC_LIGHTS: gpui::Point<Pixels> = point(px(16.), px(17.));
 
@@ -54,6 +65,8 @@ pub fn accent() -> Rgba {
 /// A browser tab: its page, any popups it opened (front last), and the
 /// pictures the tab strip and switcher show for it.
 pub struct Tab {
+    #[cfg(windows)]
+    pub web: Option<crate::compat::Embedded>,
     pub page: WebView,
     pub openers: Vec<WebView>,
     pub thumbnail: Option<Arc<RenderImage>>,
@@ -64,6 +77,8 @@ impl Tab {
     pub fn new(page: WebView) -> Self {
         Self {
             page,
+            #[cfg(windows)]
+            web: None,
             openers: Vec::new(),
             thumbnail: None,
             favicon: None,
@@ -71,6 +86,10 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
+        #[cfg(windows)]
+        if let Some(web) = &self.web {
+            return web.title();
+        }
         let title = self.page.page_title().filter(|t| !t.trim().is_empty());
         let host = self
             .page
@@ -271,35 +290,46 @@ mod animation_tests {
 impl Preview {
     /// Keep the tab strip outside the continuous workspace frame.
     pub(crate) fn browser_chrome(&self, cx: &mut Context<Self>) -> (Div, Div) {
-        let can_back = self.page.can_go_back();
-        let can_forward = self.page.can_go_forward();
+        let can_back = self.can_go_back();
+        let can_forward = self.can_go_forward();
+        let compact = self.compact_tabs;
         let mut tabs = div()
             .id("tab-strip-scroll")
             .flex_initial()
-            .w(px(202. * self.tabs.len() as f32))
+            .w(tab_strip_width(
+                self.tabs.len(),
+                if compact {
+                    TAB_COMPACT_WIDTH
+                } else {
+                    TAB_MAX_WIDTH
+                },
+            ))
             .min_w_0()
             .h_full()
             .flex()
             .items_end()
-            .gap(px(2.))
+            .gap(TAB_GAP)
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = index == self.active;
-            let loading = active
-                && !self.page_crashed()
-                && self.page.load_status() != servo::LoadStatus::Complete;
+            let loading = active && !self.page_crashed() && self.is_loading();
             tabs = tabs.child(
                 div()
                     .id(("tab", index))
                     .group("tab-pill")
                     .h(px(30.))
                     .mb(px(6.))
-                    .min_w(px(120.))
-                    .max_w(px(200.))
-                    .flex_1()
-                    .px(px(8.))
-                    .gap(px(8.))
+                    .when(!compact, |el| {
+                        el.min_w(TAB_MIN_WIDTH)
+                            .max_w(TAB_MAX_WIDTH)
+                            .flex_1()
+                            .px(px(8.))
+                            .gap(px(8.))
+                    })
+                    .when(compact, |el| {
+                        el.w(TAB_COMPACT_WIDTH).flex_none().px(px(5.)).gap(px(4.))
+                    })
                     .flex()
                     .items_center()
                     .rounded(px(7.))
@@ -309,16 +339,18 @@ impl Preview {
                     .when(active, |el| el.bg(active_bg()))
                     .when(!active, |el| el.hover(|el| el.bg(hover_bg())))
                     .child(tab_icon(tab))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(tab.title()),
-                    )
-                    .when(loading, |el| {
+                    .when(!compact, |el| {
+                        el.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(tab.title()),
+                        )
+                    })
+                    .when(loading && !compact, |el| {
                         el.child(div().size(px(5.)).flex_none().rounded_full().bg(accent()))
                     })
                     .child(
@@ -332,7 +364,7 @@ impl Preview {
                             .rounded(px(5.))
                             .text_size(px(15.))
                             .text_color(muted())
-                            .when(!active, |el| {
+                            .when(!active && !compact, |el| {
                                 el.opacity(0.55).group_hover("tab-pill", |s| s.opacity(1.))
                             })
                             .hover(|el| el.bg(frame_bg()).text_color(ink()))
@@ -348,7 +380,33 @@ impl Preview {
             );
         }
 
-        let drag = div().id("tab-strip-drag").flex_1().min_w(px(26.)).h_full();
+        // The scrolling viewport plus unused drag space gives the real tab
+        // budget, including any change to the resource meter's width.
+        let entity = cx.entity();
+        let measure_tabs = canvas(
+            move |bounds, _, cx| {
+                entity.update(cx, |this, cx| {
+                    let available = this.tab_scroll.bounds().size.width + bounds.size.width
+                        - TAB_DRAG_MIN_WIDTH;
+                    let compact = available < tab_strip_width(this.tabs.len(), TAB_MIN_WIDTH);
+                    if this.compact_tabs != compact {
+                        this.compact_tabs = compact;
+                        this.tab_scroll.scroll_to_item(this.active);
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let drag = div()
+            .id("tab-strip-drag")
+            .relative()
+            .flex_1()
+            .min_w(TAB_DRAG_MIN_WIDTH)
+            .h_full()
+            .child(measure_tabs);
         #[cfg(target_os = "windows")]
         let drag = drag.window_control_area(gpui::WindowControlArea::Drag);
         #[cfg(not(target_os = "windows"))]
@@ -386,14 +444,15 @@ impl Preview {
                 .items_center()
                 .gap(px(3.))
                 .px(px(7.))
+                .rounded_t(WORKSPACE_INNER_RADIUS)
                 .bg(panel_bg())
                 .border_b_1()
                 .border_color(border())
                 .child(icon_button("back", "back", can_back).on_click(cx.listener(
                     |this, _, _, cx| {
-                        if this.page.can_go_back() {
+                        if this.can_go_back() {
                             this.clear_page_crash();
-                            this.page.go_back(1);
+                            this.go_back();
                             this.wakes.wake();
                             cx.notify();
                         }
@@ -402,9 +461,9 @@ impl Preview {
                 .child(
                     icon_button("forward", "forward", can_forward).on_click(cx.listener(
                         |this, _, _, cx| {
-                            if this.page.can_go_forward() {
+                            if this.can_go_forward() {
                                 this.clear_page_crash();
-                                this.page.go_forward(1);
+                                this.go_forward();
                                 this.wakes.wake();
                                 cx.notify();
                             }
@@ -414,7 +473,7 @@ impl Preview {
                 .child(icon_button("reload", "reload", true).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.clear_page_crash();
-                        this.page.reload();
+                        this.reload();
                         this.wakes.wake();
                         cx.notify();
                     },

@@ -110,6 +110,10 @@ struct ResourceTooltip {
 
 impl ResourceTooltip {
     fn new(browser: WeakEntity<Preview>, cx: &mut Context<Self>) -> Self {
+        cx.on_release(|this, cx| {
+            let _ = this.browser.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
         let refresh = browser
             .upgrade()
             .map(|entity: Entity<Preview>| cx.observe(&entity, |_, _, cx| cx.notify()));
@@ -125,7 +129,25 @@ impl Render for ResourceTooltip {
         let browser = self.browser.upgrade();
         let browser = browser.as_ref().map(|entity| entity.read(cx));
         let reading = browser.and_then(|view| view.resource_usage.as_ref());
+        let host = self.browser.clone();
         let mut tooltip = div()
+            .relative()
+            .child(
+                gpui::canvas(
+                    move |bounds, window, cx| {
+                        let _ = host.update(cx, |app, _| {
+                            if let Some(web) = app.web_mut() {
+                                web.overlay(bounds, window.scale_factor());
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .w(px(320.))
             .p_3()
             .gap_2()
@@ -165,13 +187,7 @@ impl Render for ResourceTooltip {
                 tr("GPU · пик по движкам"),
                 percent_label(reading.and_then(|r| r.gpu_percent)),
             ))
-            .child(stat_row(tr("RAM процессов"), ram))
-            .child(stat_row(
-                tr("RAM всего"),
-                reading
-                    .and_then(|r| r.total_physical_bytes)
-                    .map_or_else(|| "—".into(), memory_label),
-            ));
+            .child(stat_row(tr("RAM процессов"), ram));
 
         let mut rows = div()
             .id("resource-tab-rows")
@@ -191,11 +207,13 @@ impl Render for ResourceTooltip {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .w_full()
                     .min_w_0()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_color(if index == browser.active {
@@ -205,7 +223,14 @@ impl Render for ResourceTooltip {
                             })
                             .child(tab.title()),
                     )
-                    .child(div().flex_none().child(label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(px(60.))
+                            .whitespace_nowrap()
+                            .text_right()
+                            .child(label),
+                    )
             }));
         }
         tooltip

@@ -136,6 +136,7 @@ mod windows {
         fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry32W) -> i32;
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> RawHandle;
         fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
+        fn GetExitCodeProcess(handle: RawHandle, exit_code: *mut u32) -> i32;
         fn GetLastError() -> u32;
         fn GetProcessTimes(
             process: RawHandle,
@@ -159,6 +160,24 @@ mod windows {
         Some(unsafe { OwnedHandle::from_raw_handle(handle) })
     }
 
+    // Call only after the process is known to have exited, so code 259 is
+    // not confused with the value Windows uses for a still-running process.
+    fn record_process_exit(pid: u32, role: &'static str, handle: &OwnedHandle) {
+        let mut code = 0;
+        // SAFETY: the process handle is live and the output points to a u32.
+        if unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut code) } != 0 {
+            crate::diagnostics::record(
+                "process_exit_observed",
+                format_args!("target={role} target_pid={pid} code=0x{code:08X}"),
+            );
+        } else {
+            crate::diagnostics::record(
+                "process_exit_observed",
+                format_args!("target={role} target_pid={pid} code=unavailable"),
+            );
+        }
+    }
+
     /// Only called in a Servo content process. A driver crash or a fast GPUI
     /// shutdown can leave IPC workers blocked after the browser has exited.
     /// Wait on the original parent handle so PID reuse cannot prolong the wait.
@@ -171,7 +190,10 @@ mod windows {
         }) else {
             return;
         };
-        let Some(parent) = open_process(parent_pid, SYNCHRONIZE) else {
+        let Some(parent) =
+            open_process(parent_pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)
+                .or_else(|| open_process(parent_pid, SYNCHRONIZE))
+        else {
             return;
         };
         let _ = std::thread::Builder::new()
@@ -179,6 +201,11 @@ mod windows {
             .spawn(move || {
                 // SAFETY: the owned process handle stays live until the wait completes.
                 if unsafe { WaitForSingleObject(parent.as_raw_handle(), u32::MAX) } == 0 {
+                    record_process_exit(parent_pid, "browser", &parent);
+                    crate::diagnostics::record(
+                        "content_exit",
+                        format_args!("reason=browser_exited code=0x00000000"),
+                    );
                     std::process::exit(0);
                 }
             });
@@ -367,6 +394,9 @@ mod windows {
                         continue;
                     }
                     if let Some((last, true)) = query_times(&process.handle) {
+                        if pid != root_pid {
+                            record_process_exit(pid, "descendant", &process.handle);
+                        }
                         ticks = ticks.saturating_add(last.ticks.saturating_sub(process.cpu.ticks));
                     } else {
                         incomplete = true;

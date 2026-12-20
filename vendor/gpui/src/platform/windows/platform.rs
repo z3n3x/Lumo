@@ -135,8 +135,9 @@ impl WindowsPlatform {
             handle,
             validation_number,
         ));
-        let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
-            .is_ok_and(|value| value == "true" || value == "1");
+        let disable_direct_composition = cfg!(feature = "windows-hwnd-swap-chain")
+            || std::env::var(DISABLE_DIRECT_COMPOSITION)
+                .is_ok_and(|value| value == "true" || value == "1");
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
