@@ -29,6 +29,7 @@ use servo_url::ServoUrl;
 use webrender_api::units::{DeviceIntRect, DevicePoint};
 
 use crate::dom::activation::Activatable;
+use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::trace::NoTrace;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
@@ -332,7 +333,16 @@ impl DocumentEmbedderControls {
         let editing_context = document.editing_context(cx.no_gc(), &hit_test_result.node);
 
         let has_selection = editing_context.has_uncollapsed_selection();
-        if has_selection {
+        // The embedder needs to distinguish a click inside a text selection
+        // from a click elsewhere on the same line. Range.getClientRects in
+        // this Servo version does not resolve partial text node selections.
+        if has_selection &&
+            self.window.is_top_level() &&
+            let Some(hit) = &hit_test_result.dom_position_for_selection &&
+            let Some(selection) = document.selection() &&
+            let Some(range) = selection.active_range(cx) &&
+            range.IsPointInRange(cx.no_gc(), &hit.container, hit.offset).unwrap_or(false)
+        {
             info.flags
                 .insert(ContextMenuElementInformationFlags::Selection);
         }

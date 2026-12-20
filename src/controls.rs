@@ -22,6 +22,7 @@ use servo::{
     SimpleDialog, WebView, WebViewId,
 };
 
+use crate::language::translate as tr;
 use crate::{Preview, navigation::AddressBar, selection_menu::MenuSelection};
 
 /// Something a page asked for, waiting for the UI thread.
@@ -303,19 +304,20 @@ impl Preview {
                     .text_size(px(13.))
                     .occlude()
                     .child(format!(
-                        "{} wants to use {:?}.",
-                        host.as_deref().unwrap_or("This page"),
-                        request.feature()
+                        "{} {} {}.",
+                        host.as_deref().unwrap_or(tr("Эта страница")),
+                        tr("запрашивает доступ к"),
+                        permission_label(&format!("{:?}",request.feature()))
                     ))
                     .child(div().flex_1())
-                    .child(button("perm-block", "Block").on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("perm-block", tr("Блокировать")).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(request) = this.permission.take() {
                             request.deny();
                         }
                         this.wakes.wake();
                         cx.notify();
                     })))
-                    .child(button("perm-allow", "Allow").on_click(cx.listener(|this, _, _, cx| {
+                    .child(button("perm-allow", tr("Разрешить")).on_click(cx.listener(|this, _, _, cx| {
                         if let Some(request) = this.permission.take() {
                             request.allow();
                         }
@@ -335,6 +337,16 @@ impl Preview {
             .w(self.bounds.size.width)
             .h(self.bounds.size.height)
             .occlude()
+            .when(matches!(control, Control::Menu(..)), |backdrop| {
+                backdrop.on_mouse_down(MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                    if let Some(Control::Menu(menu, _)) = this.control.take() {
+                        menu.dismiss();
+                        this.mouse_button(servo::MouseButtonAction::Down, MouseButton::Right, event.position, window);
+                        this.wakes.wake();
+                        cx.notify();
+                    }
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -376,8 +388,17 @@ impl Preview {
                 out.push(self.render_selection_menu(menu, window, cx).into_any_element());
             }
             Control::Menu(menu, MenuSelection::Default) => {
-                let at = self.device_rect(menu.position());
-                let mut list = menu_box(at, "context-menu");
+                let viewport = window.viewport_size();
+                let width = px(246.).min((viewport.width - px(16.)).max(px(1.)));
+                let content_height = menu.items().iter().fold(8., |height, item| height + match item {
+                    servo::ContextMenuItem::Separator => 9.,
+                    servo::ContextMenuItem::Item { .. } => 27.,
+                });
+                let height = px(content_height).min((viewport.height - px(16.)).max(px(1.)));
+                let origin = crate::selection_menu::popup_at(self.menu_anchor(menu), window, width, height);
+                let at = gpui::Bounds::new(origin, gpui::size(width, px(0.)));
+                let mut list = menu_box(at, "context-menu")
+                    .w(width).max_h(height).bg(crate::chrome::panel_bg());
                 for (index, item) in menu.items().iter().enumerate() {
                     match item {
                         servo::ContextMenuItem::Separator => {
@@ -386,7 +407,8 @@ impl Preview {
                         servo::ContextMenuItem::Item { label, action, enabled } => {
                             let action = *action;
                             list = list.child(
-                                row(("menu-item", index), label.clone(), *enabled, false).when(*enabled, |row| {
+                                row(("menu-item", index), menu_label(label).to_owned(), *enabled, false)
+                                    .h(px(27.)).flex_none().when(*enabled, |row| {
                                     row.on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -424,7 +446,7 @@ impl Preview {
                     .child(
                         div()
                             .text_color(rgb(0xb0b0aa))
-                            .child(format!("{} says", host.as_deref().unwrap_or("This page"))),
+                            .child(format!("{} {}", tr("Сообщение от"), host.as_deref().unwrap_or(tr("Эта страница")))),
                     )
                     .child(dialog.message().to_owned())
                     .when_some(field.clone(), |card, field| {
@@ -436,7 +458,7 @@ impl Preview {
                             .justify_end()
                             .gap_2()
                             .when(asks, |el| {
-                                el.child(button("dialog-cancel", "Cancel").on_click(cx.listener(
+                                el.child(button("dialog-cancel", tr("Отмена")).on_click(cx.listener(
                                     |this, _, _, cx| this.answer_dialog(false, cx),
                                 )))
                             })
@@ -537,3 +559,39 @@ fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(label)
 }
 
+
+fn menu_label(label: &str) -> &str {
+    tr(match label {
+        "Open Link in New View" => "Открыть ссылку в новой вкладке",
+        "Copy Link" => "Копировать ссылку",
+        "Open Image in New View" => "Открыть в новой вкладке",
+        "Copy Image Link" => "Копировать адрес изображения",
+        "Cut" => "Вырезать",
+        "Copy" => "Скопировать",
+        "Paste" => "Вставить",
+        "Select All" => "Выделить всё",
+        "Back" => "Назад",
+        "Forward" => "Вперёд",
+        "Reload" => "Обновить",
+        _ => return label,
+    })
+}
+
+// Servo exposes the feature through PermissionRequest but does not re-export its enum.
+fn permission_label(feature: &str) -> &str {
+    tr(match feature.split('(').next().unwrap_or(feature) {
+        "Geolocation" => "геолокации",
+        "Notifications" => "уведомлениям",
+        "Push" => "push-уведомлениям",
+        "Midi" => "MIDI",
+        "Camera" => "камере",
+        "Microphone" => "микрофону",
+        "Speaker" => "динамикам",
+        "DeviceInfo" => "данным устройства",
+        "BackgroundSync" => "фоновой синхронизации",
+        "PersistentStorage" => "постоянному хранилищу",
+        "ScreenWakeLock" => "управлению спящим режимом",
+        "Gamepad" => "геймпаду",
+        _ => return feature,
+    })
+}

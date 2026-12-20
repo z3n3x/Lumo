@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use crate::language::translate as tr;
 use std::time::Duration;
 
 use gpui::{
@@ -141,7 +142,7 @@ impl Render for ResourceTooltip {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Ресурсы браузера"),
+                    .child(tr("Ресурсы браузера")),
             );
         let ram = reading.map_or_else(
             || "—".into(),
@@ -161,12 +162,12 @@ impl Render for ResourceTooltip {
                 percent_label(reading.and_then(|r| r.cpu_percent)),
             ))
             .child(stat_row(
-                "GPU · пик по движкам",
+                tr("GPU · пик по движкам"),
                 percent_label(reading.and_then(|r| r.gpu_percent)),
             ))
-            .child(stat_row("RAM процессов", ram))
+            .child(stat_row(tr("RAM процессов"), ram))
             .child(stat_row(
-                "RAM всего",
+                tr("RAM всего"),
                 reading
                     .and_then(|r| r.total_physical_bytes)
                     .map_or_else(|| "—".into(), memory_label),
@@ -212,7 +213,7 @@ impl Render for ResourceTooltip {
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Буферы вкладок"),
+                    .child(tr("Буферы вкладок")),
             )
             .child(rows)
     }
@@ -245,23 +246,29 @@ fn percent_label(percent: Option<f32>) -> String {
     match percent.filter(|value| value.is_finite() && *value >= 0.) {
         None => "—".into(),
         Some(0.) => "0%".into(),
-        Some(value) if value < 0.1 => "<0,1%".into(),
-        Some(value) if value < 10. => format!("{value:.1}%").replace('.', ","),
+        Some(value) if value < 0.1 => crate::language::decimal("<0.1%".into()),
+        Some(value) if value < 10. => crate::language::decimal(format!("{value:.1}%")),
         Some(value) => format!("{value:.0}%"),
     }
 }
 
 fn memory_label(bytes: u64) -> String {
-    match bytes {
-        0 => "0 МБ".into(),
-        1..=99_999 => "<0,1 МБ".into(),
-        100_000..=9_999_999 => format!("{:.1} МБ", bytes as f64 / 1_000_000.).replace('.', ","),
-        10_000_000..=999_999_999 => format!("{:.0} МБ", bytes as f64 / 1_000_000.),
-        _ => format!("{:.2} ГБ", bytes as f64 / 1_000_000_000.).replace('.', ","),
-    }
+    let (amount, unit) = match bytes {
+        0 => ("0".to_owned(), "МБ"),
+        1..=99_999 => ("<0.1".to_owned(), "МБ"),
+        100_000..=9_999_999 => (format!("{:.1}", bytes as f64 / 1_000_000.), "МБ"),
+        10_000_000..=999_999_999 => (format!("{:.0}", bytes as f64 / 1_000_000.), "МБ"),
+        _ => (format!("{:.2}", bytes as f64 / 1_000_000_000.), "ГБ"),
+    };
+    format!("{} {}", crate::language::decimal(amount), tr(unit))
 }
 
 fn process_label(count: usize) -> &'static str {
+    match crate::language::current() {
+        1 => return if count == 1 { "process" } else { "processes" },
+        2 => return if count == 1 { "proceso" } else { "procesos" },
+        _ => (),
+    }
     match (count % 100, count % 10) {
         (11..=14, _) => "процессов",
         (_, 1) => "процесс",

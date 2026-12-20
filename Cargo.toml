@@ -26,6 +26,7 @@ unicode-segmentation = "1"
 url = "2.5"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
 # Optional WARP/ANGLE diagnostic build for GPU-less Windows guests.
 surfman = { version = "0.14.0", optional = true, features = ["sm-angle-default"] }
 

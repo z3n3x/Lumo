@@ -2,11 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::{fs, path::PathBuf, time::Duration};
+use crate::language::translate as tr;
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Animation, AnimationExt, Context, Div, Entity, FontStyle, FontWeight, HighlightStyle,
-    StrikethroughStyle, StyledText, Window, div, prelude::*, px, rgb,
+    Context, Div, Entity, FontStyle, FontWeight, HighlightStyle, StrikethroughStyle, StyledText,
+    Window, div, prelude::*, px, rgb,
 };
 use serde_json::json;
 use servo::{EventLoopWaker, JSValue, LoadStatus, WebViewId};
@@ -50,11 +55,12 @@ pub(super) struct Assistant {
     history_scroll: gpui::ScrollHandle,
     pending: bool,
     generation: u64,
-    opening: u64,
+    motion: Option<(Instant, f32)>,
+    progress: f32,
     error: Option<String>,
 }
 
-fn settings_path() -> Option<PathBuf> {
+pub(crate) fn settings_path() -> Option<PathBuf> {
     let base = if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
@@ -88,11 +94,11 @@ fn load_settings() -> AssistantSettings {
 }
 
 fn persist_settings(settings: &AssistantSettings) -> Result<(), String> {
-    let path = settings_path().ok_or("Папка настроек недоступна.")?;
+    let path = settings_path().ok_or(tr("Папка настроек недоступна."))?;
     let payload = json!({"base_url": settings.base_url, "model": settings.model});
-    fs::create_dir_all(path.parent().ok_or("Папка настроек недоступна.")?)
+    fs::create_dir_all(path.parent().ok_or(tr("Папка настроек недоступна."))?)
         .and_then(|_| fs::write(path, payload.to_string()))
-        .map_err(|_| "Не удалось сохранить адрес и модель.".into())
+        .map_err(|_| tr("Не удалось сохранить адрес и модель.").into())
 }
 
 impl Assistant {
@@ -147,7 +153,8 @@ impl Assistant {
             history_scroll: gpui::ScrollHandle::new(),
             pending: false,
             generation: 0,
-            opening: 0,
+            motion: None,
+            progress: 0.,
             error: None,
         }
     }
@@ -162,8 +169,9 @@ impl Assistant {
 impl Preview {
     pub(super) fn toggle_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.assistant_open = !self.assistant_open;
+        self.assistant.motion =
+            sidebar_motion_enabled().then(|| (Instant::now(), self.assistant.progress));
         if self.assistant_open {
-            self.assistant.opening = self.assistant.opening.wrapping_add(1);
             self.sync_assistant_page(cx);
             let field = if self.assistant.editing {
                 &self.assistant.endpoint
@@ -213,17 +221,19 @@ impl Preview {
         }
         self.sync_assistant_page(cx);
         let Some(scope) = self.assistant.scope.clone() else {
-            self.assistant.error = Some("Откройте веб-страницу, о которой хотите спросить.".into());
+            self.assistant.error =
+                Some(tr("Откройте веб-страницу, о которой хотите спросить.").into());
             cx.notify();
             return;
         };
         if self.page.load_status() != LoadStatus::Complete || self.page_crashed() {
-            self.assistant.error = Some("Дождитесь загрузки страницы или обновите вкладку.".into());
+            self.assistant.error =
+                Some(tr("Дождитесь загрузки страницы или обновите вкладку.").into());
             cx.notify();
             return;
         }
         if question.chars().take(2001).count() > 2000 {
-            self.assistant.error = Some("Сократите вопрос до 2000 символов.".into());
+            self.assistant.error = Some(tr("Сократите вопрос до 2000 символов.").into());
             cx.notify();
             return;
         }
@@ -241,7 +251,7 @@ impl Preview {
         // The model needs the source site, not URL credentials, paths, query
         // strings, fragments, or an entire demo data URL.
         let site = if scope.url.scheme() == "data" {
-            "Встроенная демо-страница".into()
+            tr("Встроенная демо-страница").into()
         } else {
             scope.url.origin().ascii_serialization()
         };
@@ -250,7 +260,7 @@ impl Preview {
         self.page.evaluate_javascript(PAGE_EXCERPT, move |result| {
             let _ = send.try_send(match result {
                 Ok(JSValue::String(text)) if !text.trim().is_empty() => Ok(text),
-                _ => Err("Не удалось получить видимый текст этой страницы.".to_owned()),
+                _ => Err(tr("Не удалось получить видимый текст этой страницы.").to_owned()),
             });
         });
         self.wakes.wake();
@@ -268,11 +278,11 @@ impl Preview {
                         receive
                             .recv()
                             .await
-                            .unwrap_or_else(|_| Err("Не удалось прочитать страницу.".into()))
+                            .unwrap_or_else(|_| Err(tr("Не удалось прочитать страницу.").into()))
                     },
                     async {
                         executor.timer(Duration::from_secs(8)).await;
-                        Err("Страница не ответила на запрос текста.".into())
+                        Err(tr("Страница не ответила на запрос текста.").into())
                     },
                 )
                 .await;
@@ -289,7 +299,7 @@ impl Preview {
                     .unwrap_or(false);
 
                 let reply = if !current {
-                    Err("Страница сменилась.".into())
+                    Err(tr("Страница сменилась.").into())
                 } else if let Ok(text) = extracted {
                     let q = question.clone();
                     let (tx, rx) = async_channel::bounded(1);
@@ -300,9 +310,9 @@ impl Preview {
                             let _ = tx.try_send(result);
                         }) {
                         Ok(_) => rx.recv().await.unwrap_or_else(|_| {
-                            Err("Локальный помощник не завершил запрос.".into())
+                            Err(tr("Локальный ассистент не завершил запрос.").into())
                         }),
-                        Err(_) => Err("Не удалось отправить запрос ассистенту.".into()),
+                        Err(_) => Err(tr("Не удалось отправить запрос ассистенту.").into()),
                     }
                 } else {
                     extracted
@@ -390,10 +400,31 @@ impl Preview {
     }
 
     pub(super) fn assistant_pending(&self) -> bool {
-        self.assistant.pending
+        self.assistant.pending || self.selection_pending()
     }
 
-    pub(super) fn assistant_panel(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn animated_assistant(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let target = if self.assistant_open { 1.0 } else { 0.0 };
+        let state = &mut self.assistant;
+        state.progress = if let Some((start, from)) = state.motion {
+            let t = (start.elapsed().as_secs_f32() / 0.205).min(1.);
+            if t < 1. {
+                window.request_animation_frame();
+            } else {
+                state.motion = None;
+            }
+            from + (target - from) * sidebar_ease(t)
+        } else {
+            target
+        };
+        (self.assistant_open || state.motion.is_some()).then(|| self.assistant_panel(cx))
+    }
+
+    fn assistant_panel(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.assistant;
         let model = state.settings.model.clone();
         let model_hint = model.clone();
@@ -409,7 +440,7 @@ impl Preview {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(crate::chrome::ink())
                     .text_size(px(15.))
-                    .child("Ассистент"),
+                    .child(tr("Ассистент")),
             )
             .child(
                 div()
@@ -435,9 +466,9 @@ impl Preview {
                     "assistant-settings",
                     "settings",
                     if state.editing {
-                        "Вернуться в чат"
+                        tr("Вернуться в чат")
                     } else {
-                        "Настройки"
+                        tr("Настройки")
                     },
                 )
                 .on_click(cx.listener(|view, _, window, cx| {
@@ -449,7 +480,7 @@ impl Preview {
                 })),
             )
             .child(
-                header_icon("assistant-close", "close", "Закрыть")
+                header_icon("assistant-close", "close", tr("Закрыть"))
                     .on_click(cx.listener(|view, _, window, cx| view.toggle_assistant(window, cx))),
             );
 
@@ -472,13 +503,13 @@ impl Preview {
                 .min_h_0()
                 .overflow_y_scroll()
                 .gap_3()
-                .child(setting("Адрес сервера", state.endpoint.clone()))
-                .child(setting("Модель", state.model.clone()))
-                .child(setting("API-ключ", state.key.clone()))
+                .child(setting(tr("Адрес сервера"), state.endpoint.clone()))
+                .child(setting(tr("Модель"), state.model.clone()))
+                .child(setting(tr("API-ключ"), state.key.clone()))
                 .child(
                     div()
                         .text_color(crate::chrome::muted())
-                        .child("Ключ хранится до закрытия браузера."),
+                        .child(tr("Ключ хранится до закрытия браузера.")),
                 )
                 .children(error)
                 .child(
@@ -486,29 +517,31 @@ impl Preview {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(
-                            button("assistant-save", "Сохранить", true).on_click(cx.listener(
-                                |view, _, window, cx| view.apply_assistant_settings(window, cx),
-                            )),
-                        )
-                        .child(
-                            button("assistant-cancel", "Отмена", false).on_click(cx.listener(
-                                |view, _, window, cx| view.leave_assistant_settings(window, cx),
-                            )),
-                        )
+                        .child(button("assistant-save", tr("Сохранить"), true).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.apply_assistant_settings(window, cx)
+                            }),
+                        ))
+                        .child(button("assistant-cancel", tr("Отмена"), false).on_click(
+                            cx.listener(|view, _, window, cx| {
+                                view.leave_assistant_settings(window, cx)
+                            }),
+                        ))
                         .when(!state.turns.is_empty(), |row| {
-                            row.child(button("assistant-reset", "Очистить чат", false).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.assistant.reset_conversation();
-                                    cx.notify();
-                                }),
-                            ))
+                            row.child(
+                                button("assistant-reset", tr("Очистить чат"), false).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.assistant.reset_conversation();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
                         }),
                 )
                 .into_any_element()
         } else {
             let send_enabled = !state.pending && state.scope.is_some();
-            let send = button("assistant-send", "Спросить", send_enabled)
+            let send = button("assistant-send", tr("Спросить"), send_enabled)
                 .h(px(COMPOSER_HEIGHT))
                 .px(px(PANEL_PAD))
                 .when(send_enabled, |button| {
@@ -544,7 +577,7 @@ impl Preview {
                                 div()
                                     .pt_1()
                                     .text_color(crate::chrome::muted())
-                                    .child("Спросите о содержании страницы."),
+                                    .child(tr("Спросите о содержании страницы.")),
                             )
                         })
                         .children(state.turns.iter().map(|turn| {
@@ -567,7 +600,7 @@ impl Preview {
                                 div()
                                     .p_2()
                                     .text_color(crate::chrome::accent())
-                                    .child("Готовлю ответ…"),
+                                    .child(tr("Готовлю ответ…")),
                             )
                         })
                         .children(error),
@@ -611,16 +644,21 @@ impl Preview {
             .w(px(330.))
             .max_w(gpui::relative(0.48))
             .overflow_hidden()
-            .child(if sidebar_motion_enabled() {
+            .bg(crate::chrome::panel_bg())
+            .child(
                 inner
-                    .with_animation(
-                        ("assistant-opening", state.opening as usize),
-                        Animation::new(Duration::from_millis(205)).with_easing(sidebar_ease),
-                        |panel, t| panel.left(px(24. * (1. - t))).opacity(0.30 + 0.70 * t),
-                    )
-                    .into_any_element()
-            } else {
-                inner.into_any_element()
+                    .left(px(32. * (1. - state.progress)))
+                    .opacity(state.progress),
+            )
+            .when(!self.assistant_open, |panel| {
+                // Resize the page once behind the graphite panel. Keep it
+                // covered during the initial reflow, then reveal it gradually.
+                panel
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .opacity((state.progress * 4.).min(1.))
+                    .child(div().absolute().top_0().left_0().size_full().occlude())
             })
     }
 }

@@ -5,6 +5,7 @@
 //! Native browser controls: a horizontal tab strip, navigation toolbar and
 //! Ctrl-Tab thumbnail switcher.
 
+use crate::language::translate as tr;
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
@@ -75,7 +76,7 @@ impl Tab {
             .page
             .url()
             .and_then(|u| u.host_str().map(str::to_owned));
-        title.or(host).unwrap_or_else(|| "Новая вкладка".into())
+        title.or(host).unwrap_or_else(|| tr("Новая вкладка").into())
     }
 }
 
@@ -430,9 +431,6 @@ impl Preview {
                     .child(self.address_bar.clone()),
             )
             .child(div().w(px(1.)).h(px(20.)).flex_none().bg(border()))
-            .when(self.assistant_pending(), |row| {
-                row.child(assistant_activity())
-            })
             .child(
                 div()
                     .id("assistant-toggle")
@@ -448,14 +446,23 @@ impl Preview {
                     .text_color(if self.assistant_open { ink() } else { muted() })
                     .cursor_pointer()
                     .hover(|el| el.bg(hover_bg()).text_color(ink()))
-                    .child(icon(
-                        "sparkle",
-                        px(14.),
-                        if self.assistant_open { ink() } else { muted() },
-                    ))
-                    .child("Помощник")
+                    .w(px(112.))
+                    .justify_center()
+                    .when(self.assistant_pending(), |button| {
+                        button.child(assistant_activity())
+                    })
+                    .when(!self.assistant_pending(), |button| {
+                        button
+                            .child(icon(
+                                "sparkle",
+                                px(14.),
+                                if self.assistant_open { ink() } else { muted() },
+                            ))
+                            .child(tr("Ассистент"))
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_assistant(window, cx))),
-            );
+            )
+            .child(self.menu_button(cx));
 
         (tab_strip, toolbar)
     }

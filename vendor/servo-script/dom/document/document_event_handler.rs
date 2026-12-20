@@ -986,7 +986,9 @@ impl DocumentEventHandler {
         }
 
         let flags = if input_event.primary_button_is_pressed() ||
-            input_event.auxiliary_button_is_pressed()
+            input_event.auxiliary_button_is_pressed() ||
+            (mouse_button_event.button == MouseButton::Secondary &&
+                mouse_button_event.action == MouseButtonAction::Down)
         {
             HitTestFlags::IncludeDomPosition
         } else {

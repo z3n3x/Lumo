@@ -60,7 +60,7 @@ impl Sampler {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::Sampler;
+pub(crate) use windows::{Sampler, watch_browser_exit};
 
 #[cfg(windows)]
 mod windows {
@@ -135,6 +135,7 @@ mod windows {
         fn Process32FirstW(snapshot: RawHandle, entry: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(snapshot: RawHandle, entry: *mut ProcessEntry32W) -> i32;
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, millis: u32) -> u32;
         fn GetLastError() -> u32;
         fn GetProcessTimes(
             process: RawHandle,
@@ -156,6 +157,31 @@ mod windows {
             return None;
         }
         Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// Only called in a Servo content process. A driver crash or a fast GPUI
+    /// shutdown can leave IPC workers blocked after the browser has exited.
+    /// Wait on the original parent handle so PID reuse cannot prolong the wait.
+    pub(crate) fn watch_browser_exit() {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let me = std::process::id();
+        let Some(parent_pid) = snapshot_children().and_then(|tree| {
+            tree.into_iter()
+                .find_map(|(pid, children)| children.contains(&me).then_some(pid))
+        }) else {
+            return;
+        };
+        let Some(parent) = open_process(parent_pid, SYNCHRONIZE) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("browser-lifetime".into())
+            .spawn(move || {
+                // SAFETY: the owned process handle stays live until the wait completes.
+                if unsafe { WaitForSingleObject(parent.as_raw_handle(), u32::MAX) } == 0 {
+                    std::process::exit(0);
+                }
+            });
     }
 
     fn query_times(process: &OwnedHandle) -> Option<(CpuCounter, bool)> {
