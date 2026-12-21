@@ -138,7 +138,7 @@ mod pdh {
     }
 
     impl Query {
-        fn open() -> Option<Self> {
+        fn open(path: &str) -> Option<Self> {
             let mut handle = 0;
             if unsafe { PdhOpenQueryW(null(), 0, &mut handle) } != 0 {
                 return None;
@@ -149,17 +149,14 @@ mod pdh {
                 primed: false,
                 buffer: Vec::new(),
             };
-            let path: Vec<_> = r"\GPU Engine(*)\Utilization Percentage"
-                .encode_utf16()
-                .chain([0])
-                .collect();
+            let path: Vec<_> = path.encode_utf16().chain([0]).collect();
             if unsafe { PdhAddEnglishCounterW(handle, path.as_ptr(), 0, &mut query.counter) } != 0 {
                 return None;
             }
             Some(query)
         }
 
-        fn sample(&mut self, is_browser: impl Fn(u32) -> bool) -> Option<f32> {
+        fn read(&mut self) -> Option<Vec<(String, Option<f64>)>> {
             if unsafe { PdhCollectQueryData(self.handle) } != 0 {
                 self.primed = false;
                 return None;
@@ -206,49 +203,93 @@ mod pdh {
             // The API stores the item array and its NUL-terminated UTF-16
             // names in our aligned buffer. Bound name reads to that buffer.
             let items = unsafe { slice::from_raw_parts(base.cast::<Item>(), count as usize) };
-            let names: Vec<_> = items
-                .iter()
-                .filter_map(|item| {
-                    let offset = item.name.addr().checked_sub(base.addr())?;
-                    if offset < size_of_val(items) || offset % 2 != 0 || offset >= bytes as usize {
-                        return None;
-                    }
-                    let name = unsafe {
-                        slice::from_raw_parts(
-                            base.cast::<u8>().add(offset).cast::<u16>(),
-                            (bytes as usize - offset) / 2,
-                        )
-                    };
-                    let end = name.iter().position(|&unit| unit == 0)?;
-                    // PDH_CSTATUS_VALID_DATA and PDH_CSTATUS_NEW_DATA.
-                    let value = (item.status <= 1).then_some(item.value);
-                    Some((String::from_utf16(&name[..end]).ok()?, value))
-                })
-                .collect();
-            browser_utilization(
-                names.iter().map(|(name, value)| (name.as_str(), *value)),
-                is_browser,
+            Some(
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let offset = item.name.addr().checked_sub(base.addr())?;
+                        if offset < size_of_val(items)
+                            || offset % 2 != 0
+                            || offset >= bytes as usize
+                        {
+                            return None;
+                        }
+                        let name = unsafe {
+                            slice::from_raw_parts(
+                                base.cast::<u8>().add(offset).cast::<u16>(),
+                                (bytes as usize - offset) / 2,
+                            )
+                        };
+                        let end = name.iter().position(|&unit| unit == 0)?;
+                        // PDH_CSTATUS_VALID_DATA and PDH_CSTATUS_NEW_DATA.
+                        let value = (item.status <= 1).then_some(item.value);
+                        Some((String::from_utf16(&name[..end]).ok()?, value))
+                    })
+                    .collect(),
             )
         }
     }
 
     #[derive(Default)]
-    pub(crate) struct Sampler {
+    struct Counter {
         query: Option<Query>,
         attempted: Option<Instant>,
     }
 
-    impl Sampler {
-        pub(crate) fn sample(&mut self, is_browser: impl Fn(u32) -> bool) -> Option<f32> {
+    impl Counter {
+        fn read(&mut self, path: &str) -> Option<Vec<(String, Option<f64>)>> {
             if self.query.is_none()
                 && self
                     .attempted
                     .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
             {
                 self.attempted = Some(Instant::now());
-                self.query = Query::open();
+                self.query = Query::open(path);
             }
-            self.query.as_mut()?.sample(is_browser)
+            self.query.as_mut()?.read()
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Sampler {
+        utilization: Counter,
+        #[cfg(any(debug_assertions, feature = "diagnostic"))]
+        dedicated_memory: Counter,
+    }
+
+    impl Sampler {
+        pub(crate) fn sample(&mut self, is_browser: impl Fn(u32) -> bool) -> Option<f32> {
+            let readings = self
+                .utilization
+                .read(r"\GPU Engine(*)\Utilization Percentage")?;
+            browser_utilization(
+                readings.iter().map(|(name, value)| (name.as_str(), *value)),
+                is_browser,
+            )
+        }
+
+        #[cfg(any(debug_assertions, feature = "diagnostic"))]
+        pub(crate) fn dedicated_memory(&mut self, is_browser: impl Fn(u32) -> bool) -> Option<u64> {
+            let readings = self
+                .dedicated_memory
+                .read(r"\GPU Process Memory(*)\Dedicated Usage")?;
+            let mut saw_valid = false;
+            let mut bytes = 0u64;
+            for (name, value) in readings {
+                let Some(pid) = name
+                    .strip_prefix("pid_")
+                    .and_then(|instance| instance.split_once('_'))
+                    .and_then(|(pid, _)| pid.parse().ok())
+                else {
+                    continue;
+                };
+                let value = value.filter(|value| value.is_finite() && *value >= 0.);
+                saw_valid |= value.is_some();
+                if is_browser(pid) {
+                    bytes = bytes.saturating_add(value? as u64);
+                }
+            }
+            saw_valid.then_some(bytes)
         }
     }
 }

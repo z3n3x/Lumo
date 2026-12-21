@@ -25,6 +25,10 @@ pub fn allowed(url: &Url) -> bool {
         && url.password().is_none()
 }
 
+pub fn available() -> bool {
+    std::env::var_os("LUMO_SERVO_ONLY").is_none()
+}
+
 pub enum Action {
     Selection(String, i32, i32),
     Tab(Url),
@@ -86,7 +90,7 @@ pub struct Embedded {
 
 impl Embedded {
     pub fn new(window: &Window, url: &Url, wakes: &BrowserWake) -> Option<Self> {
-        if !allowed(url) || std::env::var_os("LUMO_SERVO_ONLY").is_some() {
+        if !allowed(url) || !available() {
             return None;
         }
         match Self::build(window, url, wakes) {
@@ -643,7 +647,7 @@ impl Preview {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "diagnostic"))]
 impl Embedded {
     pub fn check_layout(&self, index: usize) {
         let actual = self.view.bounds().ok();

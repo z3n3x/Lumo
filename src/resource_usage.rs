@@ -10,6 +10,8 @@
 pub(crate) struct Usage {
     pub(crate) cpu_percent: Option<f32>,
     pub(crate) gpu_percent: Option<f32>,
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+    pub(crate) dedicated_gpu_bytes: Option<u64>,
     pub(crate) working_set_bytes: u64,
     pub(crate) total_physical_bytes: Option<u64>,
     pub(crate) process_count: usize,
@@ -411,6 +413,10 @@ mod windows {
 
             let process_count = processes.len();
             let gpu_percent = self.gpu.sample(|pid| processes.contains_key(&pid));
+            #[cfg(any(debug_assertions, feature = "diagnostic"))]
+            let dedicated_gpu_bytes = self
+                .gpu
+                .dedicated_memory(|pid| processes.contains_key(&pid));
             self.previous = Some(Snapshot {
                 timestamp,
                 wall,
@@ -419,6 +425,8 @@ mod windows {
             Some(Usage {
                 cpu_percent: cpu_usage,
                 gpu_percent,
+                #[cfg(any(debug_assertions, feature = "diagnostic"))]
+                dedicated_gpu_bytes,
                 working_set_bytes,
                 total_physical_bytes: total_physical_memory(),
                 process_count,

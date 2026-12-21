@@ -64,6 +64,11 @@ fn localized(key: &str, index: usize) -> &str {
             "Dirección o búsqueda en DuckDuckGo",
         ),
         "Новая вкладка" => ("New tab", "Nueva pestaña"),
+        "Открыть в WebView2" => ("Open in WebView2", "Abrir en WebView2"),
+        "Не удалось открыть страницу в WebView2." => (
+            "Could not open the page in WebView2.",
+            "No se pudo abrir la página en WebView2.",
+        ),
         "Ассистент" => ("Assistant", "Asistente"),
         "ИИ-ассистент" => ("AI assistant", "Asistente de IA"),
         "Вкл." => ("On", "Sí"),

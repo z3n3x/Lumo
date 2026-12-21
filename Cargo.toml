@@ -41,6 +41,7 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "W
 surfman = { version = "0.14.0", optional = true, features = ["sm-angle-default"] }
 
 [features]
+diagnostic = []
 windows-angle = ["dep:surfman"]
 # Audio and video through GStreamer (see the README).
 media = ["servo/media-gstreamer"]

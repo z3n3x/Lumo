@@ -1,6 +1,6 @@
 """Exercise a normal page followed by an HTTP 200 rate-limit page, offline.
 
-Set LUMO_DEBUG_EXE to a Windows debug build before running this test.
+Set LUMO_DEBUG_EXE to a Windows debug or diagnostic build before running this test.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -50,20 +50,21 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-@unittest.skipUnless(os.name == "nt" and os.getenv("LUMO_DEBUG_EXE"), "needs a Windows debug build")
+@unittest.skipUnless(os.name == "nt" and os.getenv("LUMO_DEBUG_EXE"), "needs a Windows diagnostic build")
 class LoadTest(unittest.TestCase):
-    def check_engine(self, flag, native=False, tabs=False, history=False, observer=False):
+    def check_engine(self, flag, native=False, tabs=False, history=False, observer=False, switch=False):
         exe = Path(os.environ["LUMO_DEBUG_EXE"])
         with exe.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
-            self.assertGreaterEqual(binary.find(flag.encode()), 0, "expected a debug build")
+            self.assertGreaterEqual(binary.find(flag.encode()), 0, "diagnostic flag is missing")
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         server.cookie_ok = False
         server.observer_visible = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            env = dict(os.environ, LOCALAPPDATA=tmp, APPDATA=tmp)
-            for key in ("LUMO_NATIVE_TCP","LUMO_SERVO_ONLY","LUMO_CHECK_LONG","LUMO_CHECK_TABS","LUMO_CHECK_HISTORY","GPU_BROWSER_UI"):
+            env = dict(os.environ, LOCALAPPDATA=tmp, APPDATA=tmp, LUMO_NO_STARTUP_DIALOG="1")
+            for key in ("LUMO_NATIVE_TCP", "LUMO_SERVO_ONLY", "LUMO_WEBVIEW2", "LUMO_CHECK_LONG",
+                        "LUMO_CHECK_TABS", "LUMO_CHECK_HISTORY", "LUMO_CHECK_SWITCH_ENGINE", "GPU_BROWSER_UI"):
                 env.pop(key, None)
             if history:
                 env["LUMO_CHECK_HISTORY"]="1"
@@ -71,11 +72,23 @@ class LoadTest(unittest.TestCase):
                 env["LUMO_CHECK_TABS"]="1"
             if native:
                 env["LUMO_NATIVE_TCP"] = "1"
+            if switch:
+                env["LUMO_CHECK_SWITCH_ENGINE"] = "1"
             url = f"http://127.0.0.1:{server.server_port}/"
             initial = url + "observer" if observer else url
             result = subprocess.run([exe, flag, initial] + ([url + "limit"] if tabs else []), capture_output=True, env=env,
                                     timeout=50, creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stderr[-500:])
+            if flag != "--check-load":
+                browser = [json.loads(line.split(b" ", 1)[1]) for line in result.stderr.splitlines()
+                           if line.startswith(b"browser ")]
+                self.assertEqual([sample["t"] for sample in browser], [3, 8, 15, 23], result.stderr)
+                expected = "webview2" if flag == "--check-compat" else "servo"
+                engines = [expected] * 4 if not switch else ["servo"] + ["webview2"] * 3
+                self.assertEqual([sample["engine"] for sample in browser], engines)
+                self.assertFalse(any(sample["crashed"] for sample in browser), result.stderr)
+                if expected == "servo":
+                    self.assertTrue(any(sample["servoFrame"] for sample in browser), result.stderr)
             samples = [json.loads(line.split(b" ", 1)[1]) for line in result.stderr.splitlines()
                        if line.startswith(b"t=") and b" {" in line]
             self.assertTrue(samples)
@@ -115,6 +128,12 @@ class LoadTest(unittest.TestCase):
 
     def test_compat(self):
         self.check_engine("--check-compat")
+
+    def test_servo_in_browser(self):
+        self.check_engine("--check-browser")
+
+    def test_open_servo_page_in_webview2(self):
+        self.check_engine("--check-browser", switch=True)
 
     def test_switch_menu_and_close(self):
         self.check_engine("--check-compat", tabs=True)

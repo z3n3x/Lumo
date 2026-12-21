@@ -86,6 +86,7 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
     let long = std::env::var_os("LUMO_CHECK_LONG").is_some();
     let history = std::env::var_os("LUMO_CHECK_HISTORY").is_some();
     let exercise = std::env::var_os("LUMO_CHECK_TABS").is_some();
+    let switch_engine = std::env::var_os("LUMO_CHECK_SWITCH_ENGINE").is_some();
     cx.spawn(async move |cx| {
         let mut prev = 0;
         for t in [3, 8, 15, 23, 35, 50, 65, 90, 120, 150] {
@@ -105,6 +106,21 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
                     window.scale_factor(),
                     window.viewport_size()
                 );
+                let usage = app.resource_usage;
+                let engine = if app.embedded() { "webview2" } else { "servo" };
+                eprintln!(
+                    "browser {}",
+                    serde_json::json!({
+                        "t": t,
+                        "engine": engine,
+                        "crashed": app.page_crashed(),
+                        "servoFrame": !app.embedded()
+                            && app.frame_owner == Some(app.page.id()) && app.frame.is_some(),
+                        "workingSetBytes": usage.map(|usage| usage.working_set_bytes),
+                        "dedicatedGpuBytes": usage.and_then(|usage| usage.dedicated_gpu_bytes),
+                        "incomplete": usage.map(|usage| usage.incomplete),
+                    }),
+                );
                 for (i, tab) in app.tabs.iter().enumerate() {
                     if let Some(web) = &tab.web {
                         web.check_layout(i);
@@ -114,6 +130,20 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
                                 eprintln!("sample tab={i} t={t}");
                             }
                         });
+                    } else if i == app.active && !app.page_crashed() {
+                        tab.page
+                            .evaluate_javascript(SUMMARY.to_owned(), move |result| {
+                                if let Ok(servo::JSValue::String(summary)) = result {
+                                    eprintln!("t={t} {summary}");
+                                    eprintln!("sample tab={i} t={t}");
+                                }
+                            });
+                        app.wakes.wake();
+                    }
+                }
+                if switch_engine && t == 3 {
+                    if !app.open_in_webview2(window, cx) {
+                        eprintln!("engine_switch_failed");
                     }
                 }
                 if history {

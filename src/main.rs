@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #![cfg_attr(
-    all(target_os = "windows", not(debug_assertions)),
+    all(target_os = "windows", not(any(debug_assertions, feature = "diagnostic"))),
     windows_subsystem = "windows"
 )]
 
@@ -25,7 +25,7 @@ mod gpu_surface;
 mod gpu_usage;
 mod icons;
 mod language;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, feature = "diagnostic"))]
 mod load_check;
 mod navigation;
 mod network;
@@ -222,6 +222,8 @@ struct Preview {
     menu: settings_menu::SettingsMenu,
     assistant_open: bool,
     assistant_mode: assistant_mode::AssistantMode,
+    #[cfg(windows)]
+    prefer_webview2: bool,
     assistant: assistant::Assistant,
     tab_scroll: gpui::ScrollHandle,
     compact_tabs: bool,
@@ -246,7 +248,13 @@ struct Preview {
 }
 
 impl Preview {
-    fn new(url: Url, frames: Frames, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        url: Url,
+        frames: Frames,
+        #[cfg(windows)] prefer_webview2: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (send, recv) = async_channel::bounded(1);
         let wakes = BrowserWake(send);
         let servo = build_servo(&wakes);
@@ -265,7 +273,9 @@ impl Preview {
             Frames::Gpu(surface) => surface.clone(),
         };
         #[cfg(windows)]
-        let web = compat::Embedded::new(window, &url, &wakes);
+        let web = prefer_webview2
+            .then(|| compat::Embedded::new(window, &url, &wakes))
+            .flatten();
         let initial = url.clone();
         #[cfg(windows)]
         let initial = if web.is_some() {
@@ -351,6 +361,8 @@ impl Preview {
             assistant_mode: assistant_mode::AssistantMode::new(
                 assistant::mode_path().is_none_or(|path| assistant_mode::load(&path)),
             ),
+            #[cfg(windows)]
+            prefer_webview2,
             assistant: assistant::Assistant::new(window, cx),
             tab_scroll: gpui::ScrollHandle::new(),
             compact_tabs: false,
@@ -525,7 +537,7 @@ impl Preview {
     }
 
     fn page_crashed(&self) -> bool {
-        self.events.tabs.borrow().crashed.contains(&self.page.id())
+        !self.embedded() && self.events.tabs.borrow().crashed.contains(&self.page.id())
     }
 
     fn clear_page_crash(&self) {
@@ -543,9 +555,12 @@ impl Preview {
         self.address_bar.update(cx, |bar, cx| bar.set_url(&url, cx));
         #[cfg(windows)]
         {
+            let prefer_webview2 = self.prefer_webview2 || self.embedded();
             let reuse = self.web_mut().is_some_and(|w| w.navigate(url.clone()));
             if !reuse {
-                self.tabs[self.active].web = compat::Embedded::new(window, &url, &self.wakes);
+                self.tabs[self.active].web = prefer_webview2
+                    .then(|| compat::Embedded::new(window, &url, &self.wakes))
+                    .flatten();
                 if self.embedded() {
                     self.page.load(Url::parse("about:blank").unwrap());
                 }
@@ -557,6 +572,40 @@ impl Preview {
         }
         self.wakes.wake();
         cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn can_open_in_webview2(&self) -> bool {
+        !self.embedded()
+            && compat::available()
+            && self.current_url().as_ref().is_some_and(compat::allowed)
+    }
+
+    #[cfg(windows)]
+    fn open_in_webview2(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.can_open_in_webview2() {
+            return false;
+        }
+        let Some(url) = self.current_url() else {
+            return false;
+        };
+        let Some(web) = compat::Embedded::new(window, &url, &self.wakes) else {
+            return false;
+        };
+        self.control = None;
+        self.selection_assistant = None;
+        self.permission = None;
+        self.cancel_composition();
+        self.ime = None;
+        self.clear_page_crash();
+        self.page.set_focused(false);
+        self.page.load(Url::parse("about:blank").unwrap());
+        self.tabs[self.active].web = Some(web);
+        self.events.bump_document(self.page.id());
+        window.focus(&self.focus);
+        self.wakes.wake();
+        cx.notify();
+        true
     }
 
     fn build_page(&self, url: Url) -> WebView {
@@ -575,7 +624,9 @@ impl Preview {
         let blank = url.is_none();
         let target = url.unwrap_or_else(home_url);
         #[cfg(windows)]
-        let web = compat::Embedded::new(window, &target, &self.wakes);
+        let web = (self.prefer_webview2 || (!blank && self.embedded()))
+            .then(|| compat::Embedded::new(window, &target, &self.wakes))
+            .flatten();
         #[cfg(windows)]
         let target = if web.is_some() {
             Url::parse("about:blank").unwrap()
@@ -1346,6 +1397,7 @@ fn build_servo(wakes: &BrowserWake) -> Servo {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let started = std::time::Instant::now();
     let mut args = std::env::args().skip(1);
     let address = args.next();
     let content_process = address.as_deref() == Some("--content-process");
@@ -1388,15 +1440,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "diagnostic"))]
     if address.as_deref() == Some("--check-load") {
         return load_check::run(parse_address(&args.next().ok_or("missing URL")?)?);
     }
-    #[cfg(all(debug_assertions, windows))]
-    if address.as_deref() == Some("--check-compat") {
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+    if matches!(address.as_deref(), Some("--check-browser" | "--check-compat")) {
         let url = parse_address(&args.next().ok_or("missing URL")?)?;
         let more = args.map(|s| parse_address(&s)).collect::<Result<_, _>>()?;
-        return run_browser(url, more, true);
+        return run_browser(url, more, address.as_deref(), started);
     }
     let url = match address {
         Some(address) if address == "--demo" => demo_url(),
@@ -1406,10 +1458,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Further addresses open as more tabs.
     let more: Vec<Url> = args.map(|a| parse_address(&a)).collect::<Result<_, _>>()?;
 
-    run_browser(url, more, false)
+    run_browser(url, more, None, started)
 }
 
-fn run_browser(url: Url, more: Vec<Url>, check: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run_browser(
+    url: Url,
+    more: Vec<Url>,
+    check_mode: Option<&str>,
+    started: std::time::Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let check = check_mode.is_some();
+    #[cfg(windows)]
+    let prefer_webview2 = match check_mode {
+        Some(mode) => mode == "--check-compat",
+        None => std::env::var_os("LUMO_WEBVIEW2").is_some(),
+    };
     Application::new()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {
@@ -1467,6 +1530,8 @@ fn run_browser(url: Url, more: Vec<Url>, check: bool) -> Result<(), Box<dyn std:
                         let mut preview = Preview::new(
                             if check { home_url() } else { url.clone() },
                             frames,
+                            #[cfg(windows)]
+                            prefer_webview2,
                             window,
                             cx,
                         );
@@ -1486,8 +1551,11 @@ fn run_browser(url: Url, more: Vec<Url>, check: bool) -> Result<(), Box<dyn std:
             );
             match result {
                 Ok(_host) => {
-                    diagnostics::record("window_ready", format_args!("main=true"));
-                    #[cfg(all(windows, debug_assertions))]
+                    diagnostics::record(
+                        "window_ready",
+                        format_args!("main=true startup_ms={}", started.elapsed().as_millis()),
+                    );
+                    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
                     if check {
                         load_check::observe(_host, cx);
                         return;

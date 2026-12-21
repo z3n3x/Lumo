@@ -151,6 +151,21 @@ impl Preview {
                 ));
             }
         }
+        #[cfg(windows)]
+        if self.can_open_in_webview2() {
+            menu = menu.child(
+                menu_row("open-in-webview2", tr("Открыть в WebView2")).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if this.open_in_webview2(window, cx) {
+                            this.menu = SettingsMenu::default();
+                        } else {
+                            this.menu.error = Some("Не удалось открыть страницу в WebView2.");
+                        }
+                        cx.notify();
+                    },
+                )),
+            );
+        }
         menu.child(div().h(px(1.)).bg(chrome::border()).my_1())
             .child(
                 menu_row("assistant-mode", tr("ИИ-ассистент"))

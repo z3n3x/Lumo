@@ -30,8 +30,12 @@ Based on GPU Browser. Lumo's source is licensed under [MPL 2.0](LICENSE). [Arimo
 
 ## Windows web tabs
 
-HTTP and HTTPS pages open directly in Lumo tabs using the installed WebView2 Runtime. Each tab has its own controller. The shared profile is in %LOCALAPPDATA%\Lumo\WebView2, the same location as in the compatibility preview. Other browser profiles and Servo cookies are separate. Clearing Lumo logs does not erase this profile. New windows requested by a user action become tabs. This preview does not support file downloads in WebView2.
+Servo opens HTTP and HTTPS pages by default and renders the built-in pages. On a site that has trouble in Servo, choose **Open in WebView2** from the **•••** menu to reopen the current address in the compatibility engine. WebView2 uses a separate history and cookie store. Each WebView2 tab has its own controller and shares the profile at `%LOCALAPPDATA%\Lumo\WebView2`. New windows requested from WebView2 become tabs. This preview does not support file downloads in WebView2.
 
-Servo renders built-in pages and serves as the fallback when WebView2 cannot start. Set LUMO_SERVO_ONLY=1 before launch to compare with Servo. Its TCP connector uses pingora-core and keeps Servo’s proxy routing, TLS checks and HTTP pooling. Set LUMO_NATIVE_TCP=1 for the original Servo connector. WebView2 manages its own connections.
+Set `LUMO_WEBVIEW2=1` before launch to prefer WebView2 for web tabs, or `LUMO_SERVO_ONLY=1` to disable WebView2 for that run. Lumo still needs a working Servo renderer to start. Servo's TCP connector uses pingora-core and keeps Servo's proxy routing, TLS checks and HTTP pooling. Set `LUMO_NATIVE_TCP=1` for the original Servo connector. WebView2 manages its own connections.
 
-For isolated Windows regression checks, set LUMO_DEBUG_EXE to the absolute path of a Cargo debug build and run **py -m unittest discover -s tests -p test_load.py**. Each check uses a fresh profile and a loopback server. The debug flag **--check-load URL** tests Servo. **--check-compat URL** runs the main Lumo window hidden and submits the address through the normal navigation path. It reports layout, load state and page statistics to stderr. Challenge detection is heuristic. Set LUMO_CHECK_LONG=1 to extend observation to 150 seconds.
+### Windows diagnostics
+
+The `debug` workflow builds an optimized executable with `--features diagnostic`. Set `LUMO_DEBUG_EXE` to its absolute path, or to a Cargo debug build, and run `py -m unittest discover -s tests -p test_load.py` on a Windows desktop with graphics support and the WebView2 Runtime. Each test uses a fresh profile and a loopback server.
+
+`--check-load URL` exercises Servo directly. `--check-browser URL` and `--check-compat URL` navigate through the main window with Servo and WebView2 respectively. They report the active engine, rendering or layout state, page statistics and process-tree memory to stderr. Dedicated GPU memory comes from Windows performance counters and may be unavailable. The `window_ready` log entry records time from process entry to window creation. Set `LUMO_CHECK_LONG=1` to extend observation to 150 seconds.
