@@ -17,6 +17,13 @@ impl Preview {
     pub(super) fn track_resource_usage(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         let weak = cx.entity().downgrade();
         let executor = cx.background_executor().clone();
+        let interval = if cfg!(any(debug_assertions, feature = "diagnostic"))
+            && std::env::var_os("LUMO_CHECK_LITERT_BACKEND").is_some()
+        {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(1600)
+        };
         window.spawn(cx, async move |cx| {
             let mut sampler = Sampler::default();
             loop {
@@ -36,7 +43,7 @@ impl Preview {
                 ) {
                     break;
                 }
-                executor.timer(Duration::from_millis(1600)).await;
+                executor.timer(interval).await;
             }
         })
     }

@@ -65,18 +65,24 @@ fn localized(key: &str, index: usize) -> &str {
         ),
         "Новая вкладка" => ("New tab", "Nueva pestaña"),
         "Открыть в WebView2" => ("Open in WebView2", "Abrir en WebView2"),
-        "Не удалось запустить Servo." => ("Could not start Servo.", "No se pudo iniciar Servo."),
+        "Не удалось запустить Servo." => {
+            ("Could not start Servo.", "No se pudo iniciar Servo.")
+        }
         "Не удалось запустить Servo или WebView2." => (
             "Could not start Servo or WebView2.",
             "No se pudo iniciar Servo ni WebView2.",
         ),
-        "Резервный режим WebView2" => ("WebView2 fallback mode", "Modo de respaldo WebView2"),
+        "Резервный режим WebView2" => {
+            ("WebView2 fallback mode", "Modo de respaldo WebView2")
+        }
         "Буферы вкладки" => ("Tab buffers", "Búferes de la pestaña"),
         "RAM основного процесса страницы" => (
             "Main page process RAM",
             "RAM del proceso principal de la página",
         ),
-        "Миниатюра пока недоступна" => ("Preview unavailable", "Vista previa no disponible"),
+        "Миниатюра пока недоступна" => {
+            ("Preview unavailable", "Vista previa no disponible")
+        }
         "Не удалось открыть страницу в WebView2." => (
             "Could not open the page in WebView2.",
             "No se pudo abrir la página en WebView2.",
@@ -110,6 +116,40 @@ fn localized(key: &str, index: usize) -> &str {
         "Нет ответа от сервера." => {
             ("No response from the server.", "El servidor no respondió.")
         }
+        "Своя локальная нейросеть" => {
+            ("Custom local model", "Modelo local propio")
+        }
+        "Модель (2,48 ГБ) скачивается при первом запросе." => (
+            "The model (2.48 GB) downloads on the first request.",
+            "El modelo (2,48 GB) se descarga en la primera solicitud.",
+        ),
+        "Скачиваю модель и компоненты…" => (
+            "Downloading model and components…",
+            "Descargando modelo y componentes…",
+        ),
+        "Проверяю файлы модели…" => {
+            ("Verifying model files…", "Verificando archivos del modelo…")
+        }
+        "Загружаю модель в память…" => (
+            "Loading the model into memory…",
+            "Cargando el modelo en memoria…",
+        ),
+        "Не удалось подготовить файлы модели." => (
+            "Could not prepare model files.",
+            "No se pudieron preparar los archivos del modelo.",
+        ),
+        "Контрольная сумма пакета модели не совпала." => (
+            "Model package checksum mismatch.",
+            "La suma de comprobación del paquete no coincide.",
+        ),
+        "Встроенная модель занята." => (
+            "The built-in model is busy.",
+            "El modelo integrado está ocupado.",
+        ),
+        "Модель не ответила вовремя." => (
+            "The model did not respond in time.",
+            "El modelo no respondió a tiempo.",
+        ),
         "Готовлю ответ…" => ("Preparing an answer…", "Preparando la respuesta…"),
         "Спросить" => ("Ask", "Preguntar"),
         "Папка настроек недоступна." => (

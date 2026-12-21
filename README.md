@@ -4,7 +4,7 @@
 <h1 align="center">Lumo</h1>
 <p align="center">Browse the web. Ask locally.</p>
 
-Lumo is an experimental desktop browser built with GPUI, WebView2 on Windows and Servo. Search from the address bar with DuckDuckGo, or open the assistant on the right to ask about a page or selected text. The assistant connects to a local OpenAI-compatible server, such as LM Studio.
+Lumo is an experimental desktop browser built with GPUI and Servo, with WebView2 compatibility on Windows. Search from the address bar with DuckDuckGo, or open the assistant to ask Gemma 4 E2B about a page or selected text.
 
 **Preview:** Windows x64 is the release target. The standard renderer needs Windows graphics support for Direct3D 11 and WGL interop. Lumo does not yet provide a full browser sandbox. Use it only with sites you trust.
 
@@ -34,8 +34,38 @@ Servo opens HTTP and HTTPS pages by default and renders the built-in pages. On a
 
 When Servo fails to initialize, Lumo opens a WebView2 fallback window with an address bar, tabs and navigation controls. Set `LUMO_WEBVIEW2=1` before launch to prefer WebView2 for web tabs, or `LUMO_SERVO_ONLY=1` to disable WebView2 for that run. Servo's TCP connector uses pingora-core and keeps Servo's proxy routing, TLS checks and HTTP pooling. Set `LUMO_NATIVE_TCP=1` for the original Servo connector. WebView2 manages its own connections.
 
+## Servo and WebView2 performance
+
+Servo opened Lumo 18–20% sooner and loaded both test pages faster. It also used 37–40% less RAM. WebView2 (**Chromium**) had shorter scroll frame intervals and used less dedicated GPU memory.
+
+| Page | Engine | Window ready (ms) | Page load (ms) | Scroll p95 (ms) | RAM (MiB) | VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Article | Servo | 1026 | 26.8 | 20.1 | 296.4 | 101.9 |
+| Article | WebView2 (Chromium) | 1281 | 218.5 | 16.9 | 495.8 | 69.9 |
+| Feed | Servo | 1051 | 84.6 | 20.8 | 318.5 | 128.0 |
+| Feed | WebView2 (Chromium) | 1281 | 269.0 | 16.9 | 507.6 | 76.5 |
+
+Medians of five runs per engine and page on Windows 11 (build 26100), Core i5-10600K, RTX 3050, 60 Hz. The assistant was off. Both engines loaded all 132 feed images in every run. Page load ends at the `load` event. Scroll p95 is the 95th-percentile interval between page `requestAnimationFrame` callbacks. Memory reports peak working set and dedicated GPU memory across the Lumo process tree. [Engine benchmark script](benchmarks/compare_engines.py)
+
+## Local assistant
+
+On Windows x64, new profiles default to **Gemma 4 E2B · CPU**. Open the assistant settings to select **Gemma 4 E2B · GPU** or **Custom local model** for a loopback OpenAI-compatible server such as LM Studio. Existing server settings are preserved.
+
+The first question downloads the 2.48 GB model and LiteRT-LM components, shows progress, and offers cancellation. Lumo verifies the files and caches them under `%LOCALAPPDATA%\FastBrowser\models`. After installation, the model runs offline in Lumo's process. The selected engine stays loaded for subsequent questions. Turning off the assistant or changing its settings releases the engine when the current request stops.
+
+### Gemma 4 E2B on CPU and GPU
+
+| Device | Model load (ms) | First token (s) | Full answer (s) | Decode (tokens/s) | RAM (MiB) | VRAM (MiB) | Scroll p95 idle / generating (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Core i5-10600K | 304 | 0.69 | 7.182 | 14.63 | 2768.12 | 2032.56 | 20.67 / 18.27 |
+| GeForce RTX 3050 | 2333 | 2.54 | 4.602 | 47.74 | 2210.62 | 3360.32 | 21.84 / 18.07 |
+
+Medians of three runs per device on the same host, with LiteRT-LM C API 1.1.0, an identical 96-token workload, a cached model, and a scrolling Servo tab. First-token and full-answer times start after model initialization. RAM and VRAM cover the Lumo process tree, including the browser. The CPU produced the first token sooner. The GPU decoded 3.26× faster and finished the answer 36% sooner. [Inference benchmark script](benchmarks/compare_litert.py)
+
 ### Windows diagnostics
 
 The `debug` workflow builds an optimized executable with `--features diagnostic`. Set `LUMO_DEBUG_EXE` to its absolute path, or to a Cargo debug build, and run `py -m unittest discover -s tests -p test_load.py` on a Windows desktop with graphics support and the WebView2 Runtime. Each test uses a fresh profile and a loopback server.
 
 `--check-load URL` exercises Servo directly. `--check-browser URL` and `--check-compat URL` navigate through the main window with Servo and WebView2 respectively. They report the active engine, rendering or layout state, page statistics and process-tree memory to stderr. `--check-fallback URL` simulates a Servo startup error and verifies navigation in the WebView2 fallback window. Dedicated GPU memory comes from Windows performance counters and may be unavailable. The `window_ready` log entry records time from process entry to window creation. Set `LUMO_CHECK_LONG=1` to extend main-window observation to 150 seconds.
+
+`--check-embedded-model cpu` and `--check-embedded-model gpu` exercise the installed Gemma 4 E2B package and verify an answer, cancellation, and retry. They use the normal package cache for the active Windows profile.

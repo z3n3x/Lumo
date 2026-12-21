@@ -3,7 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #![cfg_attr(
-    all(target_os = "windows", not(any(debug_assertions, feature = "diagnostic"))),
+    all(
+        target_os = "windows",
+        not(any(debug_assertions, feature = "diagnostic"))
+    ),
     windows_subsystem = "windows"
 )]
 
@@ -25,10 +28,12 @@ mod gpu_surface;
 mod gpu_usage;
 mod icons;
 mod language;
-#[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+#[cfg(windows)]
 mod litert_cpu;
 #[cfg(any(debug_assertions, feature = "diagnostic"))]
 mod load_check;
+#[cfg(windows)]
+mod local_model;
 mod navigation;
 mod network;
 mod page_text;
@@ -1501,6 +1506,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let library = args.next().ok_or("missing LiteRT-LM DLL path")?;
         let model = args.next().ok_or("missing .litertlm model path")?;
         return litert_cpu::check(std::path::Path::new(&library), std::path::Path::new(&model))
+            .map_err(Into::into);
+    }
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+    if address.as_deref() == Some("--check-embedded-model") {
+        return local_model::check(&args.next().ok_or("missing CPU/GPU backend")?)
             .map_err(Into::into);
     }
     #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]

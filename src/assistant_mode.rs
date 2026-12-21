@@ -8,6 +8,12 @@ pub struct AssistantMode {
     cancellation: Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>,
 }
 
+impl Drop for AssistantMode {
+    fn drop(&mut self) {
+        self.set_enabled(false);
+    }
+}
+
 impl AssistantMode {
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -21,6 +27,13 @@ impl AssistantMode {
 
     pub fn cancellation(&self) -> Option<async_channel::Receiver<()>> {
         self.cancellation.as_ref().map(|(_, rx)| rx.clone())
+    }
+
+    pub fn cancel_requests(&mut self) {
+        if self.enabled() {
+            self.set_enabled(false);
+            self.set_enabled(true);
+        }
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {

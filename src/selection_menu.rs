@@ -345,7 +345,7 @@ impl Preview {
         let question = question.trim().to_owned();
         let text = state.excerpt.clone();
         let token = state.token.clone();
-        let settings = self.assistant.settings_for_selection();
+        let settings = self.assistant.request_settings();
         let title = self.tabs[self.active].title();
         let url = current_url
             .map(|url| url.origin().ascii_serialization())
@@ -416,7 +416,14 @@ impl Preview {
             Answer::Working => Some(
                 div()
                     .text_color(chrome::muted())
-                    .child(tr("Готовлю ответ…")),
+                    .child(self.assistant.request_status())
+                    .child(
+                        crate::assistant::button("selection-stop-request", tr("Отмена"), false)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.assistant_mode.cancel_requests();
+                                cx.notify();
+                            })),
+                    ),
             ),
             Answer::Error(message) => Some(div().text_color(rgb(0xe9a49b)).child(message.clone())),
             Answer::Ready(blocks) => Some(render_reply(blocks)),

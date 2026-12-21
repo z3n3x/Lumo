@@ -3635,6 +3635,7 @@ dependencies = [
  "servo",
  "servo-net",
  "servo-script",
+ "sha2 0.10.9",
  "surfman",
  "tokio",
  "unicode-segmentation",

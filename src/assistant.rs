@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::{
     Preview,
-    assistant_client::{AssistantSettings, ask_cancellable, validate_settings},
+    assistant_client::{AssistantSettings, ModelSource, ask_cancellable, validate_settings},
     assistant_markdown::{Block, BlockKind, parse_markdown},
     navigation::{AddressBar, demo_url},
 };
@@ -45,6 +45,7 @@ struct Turn {
 
 pub(super) struct Assistant {
     settings: AssistantSettings,
+    draft_source: ModelSource,
     composer: Entity<AddressBar>,
     endpoint: Entity<AddressBar>,
     model: Entity<AddressBar>,
@@ -84,12 +85,16 @@ fn load_settings() -> AssistantSettings {
         .filter(|text| text.len() <= 8192)
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
     {
+        settings.source =
+            ModelSource::from_preference(value["source"].as_str().unwrap_or("external"));
         if let Some(base_url) = value["base_url"].as_str() {
             settings.base_url = base_url.into();
         }
         if let Some(model) = value["model"].as_str() {
             settings.model = model.into();
         }
+    } else {
+        settings.source = ModelSource::from_preference("cpu");
     }
     if validate_settings(&settings).is_err() {
         return AssistantSettings::default();
@@ -99,15 +104,36 @@ fn load_settings() -> AssistantSettings {
 
 fn persist_settings(settings: &AssistantSettings) -> Result<(), String> {
     let path = settings_path().ok_or(tr("Папка настроек недоступна."))?;
-    let payload = json!({"base_url": settings.base_url, "model": settings.model});
+    let payload = json!({
+        "base_url": settings.base_url,
+        "model": settings.model,
+        "source": settings.source.preference()
+    });
     fs::create_dir_all(path.parent().ok_or(tr("Папка настроек недоступна."))?)
         .and_then(|_| fs::write(path, payload.to_string()))
         .map_err(|_| tr("Не удалось сохранить адрес и модель.").into())
 }
 
 impl Assistant {
-    pub(super) fn settings_for_selection(&self) -> AssistantSettings {
+    pub(super) fn request_settings(&mut self) -> AssistantSettings {
+        #[cfg(windows)]
+        if let ModelSource::BuiltIn(backend) = self.settings.source
+            && self.settings.local.is_none()
+        {
+            match crate::local_model::LocalModel::start(backend) {
+                Ok(worker) => self.settings.local = Some(worker),
+                Err(error) => log::error!("Could not start the built-in assistant: {error}"),
+            }
+        }
         self.settings.clone()
+    }
+
+    pub(super) fn request_status(&self) -> String {
+        #[cfg(windows)]
+        if let Some(worker) = &self.settings.local {
+            return worker.status();
+        }
+        tr("Готовлю ответ…").into()
     }
 
     pub(super) fn new(window: &mut Window, cx: &mut Context<Preview>) -> Self {
@@ -146,6 +172,7 @@ impl Assistant {
         let model = create_field(&settings.model, "Идентификатор модели", false);
         let key = create_field("", "Необязательно, только на этот сеанс", true);
         Self {
+            draft_source: settings.source,
             settings,
             composer,
             endpoint,
@@ -180,6 +207,10 @@ impl Preview {
     ) {
         self.assistant_mode.set_enabled(enabled);
         if !enabled {
+            #[cfg(windows)]
+            {
+                self.assistant.settings.local = None;
+            }
             let restore_page_focus = self.assistant_open || self.selection_assistant.is_some();
             self.assistant_open = false;
             self.selection_assistant = None;
@@ -277,7 +308,7 @@ impl Preview {
         }
 
         let question = question.to_owned();
-        let settings = self.assistant.settings.clone();
+        let settings = self.assistant.request_settings();
         let history: Vec<_> = self
             .assistant
             .turns
@@ -423,6 +454,7 @@ impl Preview {
     fn open_assistant_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = &mut self.assistant;
         state.editing = true;
+        state.draft_source = state.settings.source;
         state.error = None;
         state.endpoint.update(cx, |field, cx| {
             field.replace_field(&state.settings.base_url, cx)
@@ -433,9 +465,11 @@ impl Preview {
         state.key.update(cx, |field, cx| {
             field.replace_field(&state.settings.api_key, cx)
         });
-        state
-            .endpoint
-            .update(cx, |field, cx| field.focus(window, cx));
+        if state.draft_source == ModelSource::External {
+            state
+                .endpoint
+                .update(cx, |field, cx| field.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -455,9 +489,13 @@ impl Preview {
             base_url: state.endpoint.read(cx).text().trim().into(),
             model: state.model.read(cx).text().trim().into(),
             api_key: state.key.read(cx).text().trim().into(),
+            source: state.draft_source,
+            #[cfg(windows)]
+            local: None,
         };
         match validate_settings(&requested).and_then(|_| persist_settings(&requested)) {
             Ok(()) => {
+                self.assistant_mode.cancel_requests();
                 state.settings = requested;
                 state.reset_conversation();
                 self.leave_assistant_settings(window, cx);
@@ -571,14 +609,50 @@ impl Preview {
                 .min_h_0()
                 .overflow_y_scroll()
                 .gap_3()
-                .child(setting(tr("Адрес сервера"), state.endpoint.clone()))
-                .child(setting(tr("Модель"), state.model.clone()))
-                .child(setting(tr("API-ключ"), state.key.clone()))
-                .child(
-                    div()
-                        .text_color(crate::chrome::muted())
-                        .child(tr("Ключ хранится до закрытия браузера.")),
-                )
+                .map(|form| {
+                    #[cfg(windows)]
+                    let form = form.child(
+                        div().flex().flex_wrap().gap_2().children(
+                            [
+                                ("assistant-mode-cpu", "Gemma 4 E2B · CPU", "cpu"),
+                                ("assistant-mode-gpu", "Gemma 4 E2B · GPU", "gpu"),
+                                (
+                                    "assistant-mode-external",
+                                    tr("Своя локальная нейросеть"),
+                                    "external",
+                                ),
+                            ]
+                            .map(|(id, label, value)| {
+                                let source = ModelSource::from_preference(value);
+                                button(id, label, state.draft_source == source).on_click(
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.assistant.draft_source = source;
+                                        view.assistant.error = None;
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                        ),
+                    );
+                    form
+                })
+                .when(state.draft_source == ModelSource::External, |form| {
+                    form.child(setting(tr("Адрес сервера"), state.endpoint.clone()))
+                        .child(setting(tr("Модель"), state.model.clone()))
+                        .child(setting(tr("API-ключ"), state.key.clone()))
+                        .child(
+                            div()
+                                .text_color(crate::chrome::muted())
+                                .child(tr("Ключ хранится до закрытия браузера.")),
+                        )
+                })
+                .when(state.draft_source != ModelSource::External, |form| {
+                    form.child(
+                        div()
+                            .text_color(crate::chrome::muted())
+                            .child(tr("Модель (2,48 ГБ) скачивается при первом запросе.")),
+                    )
+                })
                 .children(error)
                 .child(
                     div()
@@ -668,7 +742,14 @@ impl Preview {
                                 div()
                                     .p_2()
                                     .text_color(crate::chrome::accent())
-                                    .child(tr("Готовлю ответ…")),
+                                    .child(state.request_status())
+                                    .child(
+                                        button("assistant-stop-request", tr("Отмена"), false)
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.assistant_mode.cancel_requests();
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                         })
                         .children(error),
@@ -803,7 +884,7 @@ fn setting(label: &'static str, field: Entity<AddressBar>) -> Div {
         .child(div().flex().min_w_0().child(field))
 }
 
-fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<Div> {
+pub(super) fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .flex()

@@ -115,6 +115,10 @@ pub fn observe_recovery(host: gpui::WindowHandle<recovery::Recovery>, cx: &mut A
 
 #[cfg(windows)]
 pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
+    if let Some(backend) = std::env::var_os("LUMO_CHECK_LITERT_BACKEND") {
+        observe_litert(host, backend, cx);
+        return;
+    }
     let long = std::env::var_os("LUMO_CHECK_LONG").is_some();
     let history = std::env::var_os("LUMO_CHECK_HISTORY").is_some();
     let exercise = std::env::var_os("LUMO_CHECK_TABS").is_some();
@@ -214,6 +218,75 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
             });
         }
         gpui::Timer::after(Duration::from_secs(2)).await;
+        let _ = cx.update(|app| app.quit());
+    })
+    .detach();
+}
+
+#[cfg(windows)]
+fn observe_litert(host: gpui::WindowHandle<Preview>, backend: std::ffi::OsString, cx: &mut App) {
+    let (Some(library), Some(model)) = (
+        std::env::var_os("LUMO_CHECK_LITERT_DLL"),
+        std::env::var_os("LUMO_CHECK_LITERT_MODEL"),
+    ) else {
+        eprintln!("LiteRT benchmark needs DLL and model paths");
+        cx.quit();
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let started = Instant::now();
+        let (send, receive) = async_channel::bounded(1);
+        let mut job = Some((library, model, backend, send));
+        let mut finished = None;
+        let mut last_sample = started;
+        loop {
+            gpui::Timer::after(Duration::from_millis(16)).await;
+            if cx.update_window(host.into(), |_, window, cx| window.draw(cx).clear()).is_err() {
+                break;
+            }
+            if last_sample.elapsed() >= Duration::from_millis(250) {
+                last_sample = Instant::now();
+                let _ = host.update(cx, |app, _, _| {
+                    if let Some(sample) = app.resource_usage {
+                        eprintln!("litert_resource {}", serde_json::json!({
+                            "time_ms": litert_cpu::epoch_ms(), "ram_bytes": sample.working_set_bytes,
+                            "vram_bytes": sample.dedicated_gpu_bytes, "incomplete": sample.incomplete,
+                            "crashed": app.page_crashed(), "servo": !app.embedded()
+                        }));
+                    }
+                });
+            }
+            if started.elapsed() >= Duration::from_secs(5)
+                && let Some((library, model, backend, send)) = job.take()
+            {
+                let thread = std::thread::Builder::new().name("litert-benchmark".into()).spawn(move || {
+                    let result = litert_cpu::benchmark(
+                        std::path::Path::new(&library), std::path::Path::new(&model),
+                        &backend.to_string_lossy(),
+                    );
+                    let _ = send.try_send(result);
+                });
+                if let Err(error) = thread {
+                    eprintln!("LiteRT benchmark worker failed to start: {error}");
+                    break;
+                }
+            }
+            if job.is_none() && finished.is_none() {
+                match receive.try_recv() {
+                    Ok(result) => {
+                        if let Err(error) = result {
+                            eprintln!("LiteRT benchmark failed: {error}");
+                        }
+                        finished = Some(Instant::now());
+                    }
+                    Err(async_channel::TryRecvError::Closed) => break,
+                    Err(async_channel::TryRecvError::Empty) => {}
+                }
+            }
+            if finished.is_some_and(|time| time.elapsed() >= Duration::from_secs(2)) {
+                break;
+            }
+        }
         let _ = cx.update(|app| app.quit());
     })
     .detach();

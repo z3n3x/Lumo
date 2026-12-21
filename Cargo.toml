@@ -29,6 +29,7 @@ unicode-segmentation = "1"
 url = "2.5"
 
 [target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
 # Present GPUI through an HWND swap chain so the WebView2 child is visible.
 gpui = { version = "0.2.2", features = ["windows-hwnd-swap-chain"] }
 webview2-com = "=0.39.1"
