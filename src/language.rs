@@ -116,9 +116,10 @@ fn localized(key: &str, index: usize) -> &str {
         "Нет ответа от сервера." => {
             ("No response from the server.", "El servidor no respondió.")
         }
-        "Своя локальная нейросеть" => {
-            ("Custom local model", "Modelo local propio")
-        }
+        "OpenAI-совместимый провайдер" => (
+            "OpenAI-compatible provider",
+            "Proveedor compatible con OpenAI",
+        ),
         "Модель (2,48 ГБ) скачивается при первом запросе." => (
             "The model (2.48 GB) downloads on the first request.",
             "El modelo (2,48 GB) se descarga en la primera solicitud.",

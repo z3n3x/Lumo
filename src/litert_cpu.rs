@@ -439,6 +439,8 @@ impl Engine {
         &self,
         prompt: &str,
         cancellation: &async_channel::Receiver<()>,
+        #[cfg(any(debug_assertions, feature = "diagnostic"))]
+        streaming: &std::sync::atomic::AtomicBool,
     ) -> Result<String, String> {
         use crate::local_model::check_cancel;
         check_cancel(cancellation)?;
@@ -535,6 +537,10 @@ impl Engine {
                         }
                         if answer.len() > 256 * 1024 {
                             break Err("LiteRT-LM response is too large".into());
+                        }
+                        #[cfg(any(debug_assertions, feature = "diagnostic"))]
+                        if !answer.is_empty() {
+                            streaming.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         if chunk.final_chunk {
                             library.check(wait(conversation.raw), "generation completion")?;

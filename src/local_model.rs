@@ -13,6 +13,8 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(any(debug_assertions, feature = "diagnostic"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -72,6 +74,15 @@ enum Progress {
 pub struct LocalModel {
     jobs: Sender<Job>,
     progress: Arc<Mutex<Progress>>,
+    #[cfg(any(debug_assertions, feature = "diagnostic"))]
+    probe: WorkerProbe,
+}
+
+#[cfg(any(debug_assertions, feature = "diagnostic"))]
+#[derive(Clone)]
+pub(super) struct WorkerProbe {
+    pub streaming: Arc<AtomicBool>,
+    pub stopped: Receiver<bool>,
 }
 
 struct Job {
@@ -85,6 +96,15 @@ impl LocalModel {
         let (jobs, queue) = async_channel::bounded::<Job>(1);
         let progress = Arc::new(Mutex::new(Progress::Idle));
         let status = progress.clone();
+        #[cfg(any(debug_assertions, feature = "diagnostic"))]
+        let (stopped, done) = async_channel::bounded(1);
+        #[cfg(any(debug_assertions, feature = "diagnostic"))]
+        let streaming = Arc::new(AtomicBool::new(false));
+        #[cfg(any(debug_assertions, feature = "diagnostic"))]
+        let probe = WorkerProbe {
+            streaming: streaming.clone(),
+            stopped: done,
+        };
         let root = crate::assistant::settings_path()
             .ok_or(tr("Папка настроек недоступна."))?
             .with_file_name("models")
@@ -93,6 +113,8 @@ impl LocalModel {
             .name("lumo-litert".into())
             .spawn(move || {
                 let mut engine = None;
+                #[cfg(any(debug_assertions, feature = "diagnostic"))]
+                let mut interrupted = false;
                 while let Ok(job) = queue.recv_blocking() {
                     let result = (|| {
                         check_cancel(&job.cancellation)?;
@@ -104,17 +126,37 @@ impl LocalModel {
                             engine = Some(loaded);
                         }
                         *status.lock().unwrap() = Progress::Idle;
-                        engine
-                            .as_ref()
-                            .unwrap()
-                            .answer(&job.prompt, &job.cancellation)
+                        engine.as_ref().unwrap().answer(
+                            &job.prompt,
+                            &job.cancellation,
+                            #[cfg(any(debug_assertions, feature = "diagnostic"))]
+                            &streaming,
+                        )
                     })();
+                    #[cfg(any(debug_assertions, feature = "diagnostic"))]
+                    {
+                        interrupted = streaming.swap(false, Ordering::Relaxed)
+                            && matches!(&result, Err(error) if error == tr("Запрос отменён."));
+                    }
                     *status.lock().unwrap() = Progress::Idle;
                     let _ = job.reply.try_send(result);
                 }
+                drop(engine);
+                #[cfg(any(debug_assertions, feature = "diagnostic"))]
+                let _ = stopped.try_send(interrupted);
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self { jobs, progress })
+        Ok(Self {
+            jobs,
+            progress,
+            #[cfg(any(debug_assertions, feature = "diagnostic"))]
+            probe,
+        })
+    }
+
+    #[cfg(any(debug_assertions, feature = "diagnostic"))]
+    pub(super) fn probe(&self) -> WorkerProbe {
+        self.probe.clone()
     }
 
     pub fn answer(&self, prompt: String, cancellation: Receiver<()>) -> Result<String, String> {

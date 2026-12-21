@@ -136,6 +136,19 @@ impl Assistant {
         tr("Готовлю ответ…").into()
     }
 
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+    pub(super) fn worker_probe(&self) -> Option<crate::local_model::WorkerProbe> {
+        self.settings.local.as_ref().map(|worker| worker.probe())
+    }
+
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+    pub(super) fn diagnostic_reply(&self) -> Result<Option<&str>, &str> {
+        match &self.error {
+            Some(error) => Err(error),
+            None => Ok(self.turns.last().map(|turn| turn.answer.as_str())),
+        }
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Preview>) -> Self {
         let settings = load_settings();
         let weak = cx.entity().downgrade();
@@ -277,7 +290,12 @@ impl Preview {
         }
     }
 
-    fn ask_about_page(&mut self, question: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask_about_page(
+        &mut self,
+        question: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.assistant_open || self.assistant.pending || self.assistant.editing {
             return;
         }
@@ -532,8 +550,6 @@ impl Preview {
 
     fn assistant_panel(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.assistant;
-        let model = state.settings.model.clone();
-        let model_hint = model.clone();
         let header = div()
             .flex()
             .flex_none()
@@ -542,30 +558,11 @@ impl Preview {
             .gap(px(6.))
             .child(
                 div()
-                    .flex_none()
+                    .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(crate::chrome::ink())
                     .text_size(px(15.))
                     .child(tr("Ассистент")),
-            )
-            .child(
-                div()
-                    .id("assistant-model-pill")
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded_full()
-                    .bg(rgb(0x2b2e2e))
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_color(rgb(0xc3c9c9))
-                    .text_size(px(11.))
-                    .child(model)
-                    .tooltip(move |_, cx| {
-                        let text = model_hint.clone();
-                        cx.new(|_| HeaderHint(text)).into()
-                    }),
             )
             .child(
                 header_icon(
@@ -618,7 +615,7 @@ impl Preview {
                                 ("assistant-mode-gpu", "Gemma 4 E2B · GPU", "gpu"),
                                 (
                                     "assistant-mode-external",
-                                    tr("Своя локальная нейросеть"),
+                                    tr("OpenAI-совместимый провайдер"),
                                     "external",
                                 ),
                             ]

@@ -49,7 +49,7 @@ Medians of five runs per engine and page on Windows 11 (build 26100), Core i5-10
 
 ## Local assistant
 
-On Windows x64, new profiles default to **Gemma 4 E2B · CPU**. Open the assistant settings to select **Gemma 4 E2B · GPU** or **Custom local model** for a loopback OpenAI-compatible server such as LM Studio. Existing server settings are preserved.
+On Windows x64, new profiles default to **Gemma 4 E2B · CPU**. Open the assistant settings to select **Gemma 4 E2B · GPU** or **OpenAI-compatible provider** for a loopback server such as LM Studio. Existing server settings are preserved.
 
 The first question downloads the 2.48 GB model and LiteRT-LM components, shows progress, and offers cancellation. Lumo verifies the files and caches them under `%LOCALAPPDATA%\FastBrowser\models`. After installation, the model runs offline in Lumo's process. The selected engine stays loaded for subsequent questions. Turning off the assistant or changing its settings releases the engine when the current request stops.
 

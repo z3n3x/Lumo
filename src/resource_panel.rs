@@ -17,7 +17,13 @@ impl Preview {
     pub(super) fn track_resource_usage(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         let weak = cx.entity().downgrade();
         let executor = cx.background_executor().clone();
-        let interval = if cfg!(any(debug_assertions, feature = "diagnostic"))
+        #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+        let cycle = std::env::var_os("LUMO_CHECK_ASSISTANT_CYCLE").is_some();
+        #[cfg(not(all(windows, any(debug_assertions, feature = "diagnostic"))))]
+        let cycle = false;
+        let interval = if cycle {
+            Duration::from_millis(100)
+        } else if cfg!(any(debug_assertions, feature = "diagnostic"))
             && std::env::var_os("LUMO_CHECK_LITERT_BACKEND").is_some()
         {
             Duration::from_millis(250)
@@ -34,6 +40,18 @@ impl Preview {
                     })
                     .await;
                 sampler = next;
+                #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+                if cycle && let Some(sample) = reading {
+                    eprintln!(
+                        "assistant_memory {}",
+                        serde_json::json!({
+                            "time_ms": crate::litert_cpu::epoch_ms(),
+                            "ram_bytes": sample.working_set_bytes,
+                            "vram_bytes": sample.dedicated_gpu_bytes,
+                            "incomplete": sample.incomplete
+                        })
+                    );
+                }
                 if !matches!(
                     cx.update(|_, cx| weak.update(cx, |view, cx| {
                         view.resource_usage = reading;

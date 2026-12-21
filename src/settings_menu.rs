@@ -57,6 +57,18 @@ fn switch(enabled: bool) -> impl IntoElement {
 }
 
 impl Preview {
+    pub(super) fn toggle_assistant_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enabled = !self.assistant_mode.enabled();
+        let saved =
+            assistant::mode_path().is_some_and(|path| assistant_mode::save(&path, enabled).is_ok());
+        // Disabling works for this session even if persistence fails.
+        if saved || !enabled {
+            self.set_assistant_enabled(enabled, window, cx);
+        }
+        self.menu.error = (!saved).then_some("Не удалось сохранить режим ассистента.");
+        cx.notify();
+    }
+
     pub fn menu_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("browser-menu")
@@ -171,16 +183,7 @@ impl Preview {
                 menu_row("assistant-mode", tr("ИИ-ассистент"))
                     .child(switch(self.assistant_mode.enabled()))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let enabled = !this.assistant_mode.enabled();
-                        let saved = assistant::mode_path()
-                            .is_some_and(|path| assistant_mode::save(&path, enabled).is_ok());
-                        // Disabling works for this session even if persistence fails.
-                        if saved || !enabled {
-                            this.set_assistant_enabled(enabled, window, cx);
-                        }
-                        this.menu.error =
-                            (!saved).then_some("Не удалось сохранить режим ассистента.");
-                        cx.notify();
+                        this.toggle_assistant_mode(window, cx);
                     })),
             )
             .child(

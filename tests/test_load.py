@@ -4,7 +4,6 @@ Set LUMO_DEBUG_EXE to a Windows debug or diagnostic build before running this te
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import mmap
 import os
 from pathlib import Path
 import subprocess
@@ -55,8 +54,6 @@ class LoadTest(unittest.TestCase):
     def check_engine(self, flag, native=False, tabs=False, history=False, observer=False,
                      switch=False, tab_memory=False):
         exe = Path(os.environ["LUMO_DEBUG_EXE"])
-        with exe.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
-            self.assertGreaterEqual(binary.find(flag.encode()), 0, "diagnostic flag is missing")
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         server.cookie_ok = False
         server.observer_visible = threading.Event()

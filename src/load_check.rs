@@ -115,6 +115,10 @@ pub fn observe_recovery(host: gpui::WindowHandle<recovery::Recovery>, cx: &mut A
 
 #[cfg(windows)]
 pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
+    if std::env::var_os("LUMO_CHECK_ASSISTANT_CYCLE").is_some() {
+        observe_assistant_cycle(host, cx);
+        return;
+    }
     if let Some(backend) = std::env::var_os("LUMO_CHECK_LITERT_BACKEND") {
         observe_litert(host, backend, cx);
         return;
@@ -285,6 +289,163 @@ fn observe_litert(host: gpui::WindowHandle<Preview>, backend: std::ffi::OsString
             }
             if finished.is_some_and(|time| time.elapsed() >= Duration::from_secs(2)) {
                 break;
+            }
+        }
+        let _ = cx.update(|app| app.quit());
+    })
+    .detach();
+}
+
+#[cfg(windows)]
+fn observe_assistant_cycle(host: gpui::WindowHandle<Preview>, cx: &mut App) {
+    use std::sync::atomic::Ordering;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Stage {
+        Page,
+        Baseline,
+        FirstQuestion,
+        Streaming,
+        Stopping,
+        Disabled,
+        Reenabled,
+        Retry,
+    }
+
+    fn mark(phase: &str) {
+        eprintln!(
+            "assistant_cycle {}",
+            serde_json::json!({
+                "phase": phase, "time_ms": litert_cpu::epoch_ms()
+            })
+        );
+    }
+
+    cx.spawn(async move |cx| {
+        let start = Instant::now();
+        let mut stage = Stage::Page;
+        let mut since = start;
+        let mut probe: Option<local_model::WorkerProbe> = None;
+        loop {
+            gpui::Timer::after(Duration::from_millis(32)).await;
+            if start.elapsed() >= Duration::from_secs(180) {
+                eprintln!("Assistant cycle timed out at {stage:?}");
+                break;
+            }
+            if cx.update_window(host.into(), |_, window, cx| window.draw(cx).clear()).is_err() {
+                eprintln!("Assistant cycle lost the browser window");
+                break;
+            }
+            let step = host.update(cx, |app, window, cx| -> Result<bool, String> {
+                if app.page_crashed() || app.embedded() {
+                    return Err("The Servo tab failed".into());
+                }
+                let reply = app.assistant.diagnostic_reply().map_err(str::to_owned)?;
+                let persisted = || assistant::mode_path().is_some_and(|path| assistant_mode::load(&path));
+                let next = match stage {
+                    Stage::Page if !app.is_loading() && app.current_url().is_some_and(|url| url.scheme() == "http") => {
+                        if app.assistant_mode.enabled() || persisted() || app.assistant.worker_probe().is_some() {
+                            return Err("The profile must start with the assistant disabled".into());
+                        }
+                        mark("baseline");
+                        Stage::Baseline
+                    }
+                    Stage::Baseline if since.elapsed() >= Duration::from_secs(5) => {
+                        app.toggle_assistant_mode(window, cx);
+                        if !app.assistant_mode.enabled() || !persisted() || app.assistant.worker_probe().is_some() {
+                            return Err("Enabling did not preserve lazy loading".into());
+                        }
+                        app.toggle_assistant(window, cx);
+                        app.ask_about_page(
+                            "Copy every item in the household inventory on this page. Start with item 1 and write one numbered item per line.",
+                            window, cx,
+                        );
+                        probe = Some(app.assistant.worker_probe().ok_or("No built-in model worker")?);
+                        mark("first_question");
+                        Stage::FirstQuestion
+                    }
+                    Stage::FirstQuestion if probe.as_ref().unwrap().streaming.load(Ordering::Relaxed) => {
+                        mark("streaming");
+                        Stage::Streaming
+                    }
+                    Stage::Streaming if since.elapsed() >= Duration::from_millis(650) => {
+                        if !app.assistant_pending() || !probe.as_ref().unwrap().streaming.load(Ordering::Relaxed) || reply.is_some() {
+                            return Err("The answer ended before the assistant was disabled".into());
+                        }
+                        app.toggle_assistant_mode(window, cx);
+                        if app.assistant_mode.enabled() || persisted() || app.assistant_open || app.assistant_pending()
+                            || app.selection_assistant.is_some() || app.assistant.worker_probe().is_some()
+                        {
+                            return Err("The assistant remained accessible after disabling".into());
+                        }
+                        app.toggle_assistant(window, cx);
+                        app.open_selection_assistant("Disabled assistant probe".into(), gpui::point(px(150.), px(160.)), window, cx);
+                        app.ask_about_page("Ignored while disabled", window, cx);
+                        if app.assistant_open || app.selection_assistant.is_some() || app.assistant.worker_probe().is_some() {
+                            return Err("Disabled assistant accepted a request".into());
+                        }
+                        mark("disabled");
+                        Stage::Stopping
+                    }
+                    Stage::Stopping => match probe.as_ref().unwrap().stopped.try_recv() {
+                        Ok(true) => {
+                            mark("stopped");
+                            Stage::Disabled
+                        }
+                        Ok(false) => return Err("The native answer was not cancelled".into()),
+                        Err(async_channel::TryRecvError::Empty) => return Ok(false),
+                        Err(async_channel::TryRecvError::Closed) => return Err("Model worker stopped without reporting cancellation".into()),
+                    },
+                    Stage::Disabled if since.elapsed() >= Duration::from_secs(10) => {
+                        if reply.is_some() || app.assistant_pending() || app.assistant.worker_probe().is_some() {
+                            return Err("A reply or worker appeared while disabled".into());
+                        }
+                        app.toggle_assistant_mode(window, cx);
+                        if !persisted() || !app.assistant_mode.enabled() {
+                            return Err("Re-enabling did not persist".into());
+                        }
+                        mark("reenabled");
+                        Stage::Reenabled
+                    }
+                    Stage::Reenabled if since.elapsed() >= Duration::from_secs(2) => {
+                        if reply.is_some() || app.assistant_pending() || app.assistant.worker_probe().is_some() {
+                            return Err("Re-enabling started work before a new question".into());
+                        }
+                        app.toggle_assistant(window, cx);
+                        app.ask_about_page(
+                            "What is the capital of France? Reply with only the city's name.",
+                            window, cx,
+                        );
+                        if app.assistant.worker_probe().is_none() {
+                            return Err("The second question failed to start a new model worker".into());
+                        }
+                        mark("retry");
+                        Stage::Retry
+                    }
+                    Stage::Retry if reply.is_some() => {
+                        if !reply.unwrap().to_lowercase().contains("paris") {
+                            return Err("The assistant did not answer the retry correctly".into());
+                        }
+                        mark("passed");
+                        return Ok(true);
+                    }
+                    _ => return Ok(false),
+                };
+                stage = next;
+                since = Instant::now();
+                Ok(false)
+            });
+            match step {
+                Ok(Ok(false)) => {}
+                Ok(Ok(true)) => break,
+                Ok(Err(error)) => {
+                    eprintln!("Assistant cycle failed at {stage:?}: {error}");
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("Assistant cycle failed: {error}");
+                    break;
+                }
             }
         }
         let _ = cx.update(|app| app.quit());
