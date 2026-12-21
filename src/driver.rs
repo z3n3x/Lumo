@@ -51,13 +51,18 @@ fn nvidia_version() -> Option<[u16; 4]> {
 }
 
 pub fn configure(prefs: &mut servo::Preferences) {
-    // --demo reproduces a native access violation in nvoglv64 during
-    // CreateContext. Return the normal context-creation failure before IPC.
-    if nvidia_version() == Some([32, 0, 16, 1714]) {
-        prefs.webgl_testing_context_creation_error = true;
-        crate::diagnostics::record(
-            "webgl_unavailable",
-            format_args!("driver=nvoglv64 version=32.0.16.1714"),
-        );
+    // The local WebGL fixture and a public portal reproduce a native access violation
+    // in 610.62. The built-in demo reproduces it in 617.14.
+    let Some([a, b, c, d @ (1062 | 1714)]) = nvidia_version() else {
+        return;
+    };
+    if [a, b, c] != [32, 0, 16] {
+        return;
     }
+    // Return the normal context-creation failure before calling the WGL driver.
+    prefs.webgl_testing_context_creation_error = true;
+    crate::diagnostics::record(
+        "webgl_unavailable",
+        format_args!("driver=nvoglv64 version={a}.{b}.{c}.{d}"),
+    );
 }

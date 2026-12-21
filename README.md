@@ -14,7 +14,7 @@ Open **•••** beside the assistant to switch between Русский, Englis
 
 Select text on a page and right-click inside the selection to copy it, ask the local assistant or search DuckDuckGo. Right-click outside the selection for the standard menu. The assistant uses a separate question field for the selected passage. Press **Esc** to dismiss the popup.
 
-On Windows, the Servo WGL renderer declines WebGL context creation when it detects NVIDIA OpenGL driver `32.0.16.1714`. The built-in demo reproduces a native driver crash on this version. Sites that require WebGL may have limited functionality.
+On Windows, Servo declines WebGL context creation on NVIDIA WGL driver versions `32.0.16.1062` and `32.0.16.1714`. The earlier version crashed Lumo on a public portal, and the later version reproduced the crash in Lumo's demo. For sites that require WebGL on those drivers, choose **Open in WebView2**.
 
 ### Build on Windows
 
@@ -61,6 +61,15 @@ The first question downloads the 2.48 GB model and LiteRT-LM components, shows p
 | GeForce RTX 3050 | 2333 | 2.54 | 4.602 | 47.74 | 2210.62 | 3360.32 | 21.84 / 18.07 |
 
 Medians of three runs per device on the same host, with LiteRT-LM C API 1.1.0, an identical 96-token workload, a cached model, and a scrolling Servo tab. First-token and full-answer times start after model initialization. RAM and VRAM cover the Lumo process tree, including the browser. The CPU produced the first token sooner. The GPU decoded 3.26× faster and finished the answer 36% sooner. [Inference benchmark script](benchmarks/compare_litert.py)
+
+### Turning off the assistant during an answer
+
+| Device | Successful runs | RAM released (MiB) | VRAM change (MiB) | Time to unload (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Core i5-10600K | 3/3 | 1,266.3 | +2.0 | 327 |
+| GeForce RTX 3050 | 3/3 | 751.4 | −1,321.1 | 277 |
+
+Each run turned the assistant off after it began generating text, then turned it back on and verified a fresh answer. The table shows medians across three runs per device on the same Windows 11 host. RAM measures the Lumo process tree's working set. VRAM measures dedicated GPU memory across that tree. Memory changes compare active generation with the 5–10 seconds after the model worker stopped. [Shutdown benchmark script](benchmarks/check_assistant_cycle.py)
 
 ### Windows diagnostics
 
