@@ -14,7 +14,7 @@ use gpui::{
 };
 use servo::{EventLoopWaker, WebView};
 
-use crate::{Preview, icons::icon};
+use crate::{Preview, icons::icon, tab_hover::TabHover};
 
 /// The workspace has one border around the toolbar and viewport.
 pub const FRAME: Pixels = px(4.);
@@ -140,7 +140,7 @@ pub fn favicon(page: &WebView) -> Option<Arc<RenderImage>> {
     Some(render_image(image, 64))
 }
 
-fn icon_button(id: &'static str, symbol: &'static str, enabled: bool) -> Stateful<Div> {
+pub(super) fn icon_button(id: &'static str, symbol: &'static str, enabled: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -164,7 +164,7 @@ fn icon_button(id: &'static str, symbol: &'static str, enabled: bool) -> Statefu
 
 /// Windows GPUI maps these hit areas to genuine Win32 caption actions.
 #[cfg(target_os = "windows")]
-fn windows_caption_buttons() -> Div {
+pub(super) fn windows_caption_buttons() -> Div {
     use gpui::WindowControlArea;
     let button = |id: &'static str, symbol: &'static str, area, hover: Rgba| {
         div()
@@ -316,6 +316,8 @@ impl Preview {
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = index == self.active;
             let loading = active && !self.page_crashed() && self.is_loading();
+            let browser = cx.entity().downgrade();
+            let page = tab.page.id();
             tabs = tabs.child(
                 div()
                     .id(("tab", index))
@@ -340,6 +342,14 @@ impl Preview {
                     .cursor_pointer()
                     .when(active, |el| el.bg(active_bg()))
                     .when(!active, |el| el.hover(|el| el.bg(hover_bg())))
+                    .hoverable_tooltip(move |_, cx| {
+                        let data = browser.upgrade().and_then(|entity| {
+                            let browser = entity.read(cx);
+                            browser.tabs.iter().find(|tab| tab.page.id() == page)
+                                .map(|tab| browser.tab_hover_data(tab))
+                        }).unwrap_or_default();
+                        cx.new(|cx| TabHover::new(data, browser.clone(), Preview::place_tab_hover, cx)).into()
+                    })
                     .child(tab_icon(tab))
                     .when(!compact, |el| {
                         el.child(

@@ -65,6 +65,15 @@ fn localized(key: &str, index: usize) -> &str {
         ),
         "Новая вкладка" => ("New tab", "Nueva pestaña"),
         "Открыть в WebView2" => ("Open in WebView2", "Abrir en WebView2"),
+        "Не удалось запустить Servo." => ("Could not start Servo.", "No se pudo iniciar Servo."),
+        "Не удалось запустить Servo или WebView2." => (
+            "Could not start Servo or WebView2.",
+            "No se pudo iniciar Servo ni WebView2.",
+        ),
+        "Резервный режим WebView2" => ("WebView2 fallback mode", "Modo de respaldo WebView2"),
+        "Буферы вкладки" => ("Tab buffers", "Búferes de la pestaña"),
+        "RAM выделенных процессов" => ("Dedicated renderer RAM", "RAM de renderizadores exclusivos"),
+        "Миниатюра пока недоступна" => ("Preview unavailable", "Vista previa no disponible"),
         "Не удалось открыть страницу в WebView2." => (
             "Could not open the page in WebView2.",
             "No se pudo abrir la página en WebView2.",

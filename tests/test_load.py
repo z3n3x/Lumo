@@ -79,7 +79,10 @@ class LoadTest(unittest.TestCase):
             result = subprocess.run([exe, flag, initial] + ([url + "limit"] if tabs else []), capture_output=True, env=env,
                                     timeout=50, creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stderr[-500:])
-            if flag != "--check-load":
+            if flag == "--check-fallback":
+                self.assertEqual(result.stderr.count(b"layout tab=0 shown=true match=true intact=true"),
+                                 4, result.stderr)
+            elif flag != "--check-load":
                 browser = [json.loads(line.split(b" ", 1)[1]) for line in result.stderr.splitlines()
                            if line.startswith(b"browser ")]
                 self.assertEqual([sample["t"] for sample in browser], [3, 8, 15, 23], result.stderr)
@@ -114,6 +117,11 @@ class LoadTest(unittest.TestCase):
                 self.assertTrue(server.observer_visible.is_set(), "missing visible IntersectionObserver callback")
             log = (Path(tmp) / "Lumo/logs/lumo.log").read_text()
             self.assertGreaterEqual(log.count("status=200"), 2)
+            if flag == "--check-fallback":
+                self.assertIn("servo_startup_failed", log)
+                self.assertIn("window_ready main=true engine=webview2 fallback=true", log)
+                self.assertNotIn("renderer_ready", log)
+                self.assertNotIn(" content process_start ", log)
             for private in ("probe=yes", "127.0.0.1", "requesting a lot", "/limit"):
                 self.assertNotIn(private, log)
 
@@ -134,6 +142,9 @@ class LoadTest(unittest.TestCase):
 
     def test_open_servo_page_in_webview2(self):
         self.check_engine("--check-browser", switch=True)
+
+    def test_webview2_when_servo_startup_fails(self):
+        self.check_engine("--check-fallback")
 
     def test_switch_menu_and_close(self):
         self.check_engine("--check-compat", tabs=True)

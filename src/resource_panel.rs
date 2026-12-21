@@ -5,13 +5,12 @@
 use crate::language::translate as tr;
 use std::time::Duration;
 
-use gpui::{
-    AnyView, Context, Div, Entity, RenderImage, Task, WeakEntity, Window, div, prelude::*, px, rgb,
-};
+use gpui::{AnyView, Context, Div, Entity, Task, WeakEntity, Window, div, prelude::*, px, rgb};
 
 use crate::{
     Preview, chrome,
     resource_usage::{Sampler, Usage},
+    tab_hover::memory_label,
 };
 
 impl Preview {
@@ -75,31 +74,6 @@ impl Preview {
                 let browser = browser.clone();
                 cx.new(|cx| ResourceTooltip::new(browser, cx)).into()
             })
-    }
-
-    fn tab_buffer_bytes(&self, tab: &chrome::Tab) -> Option<u64> {
-        let mut buffers: Vec<&RenderImage> = Vec::with_capacity(3);
-        if let Some(icon) = tab.favicon.as_deref() {
-            buffers.push(icon);
-        }
-        if let Some(thumb) = tab.thumbnail.as_deref() {
-            buffers.push(thumb);
-        }
-        if self.frame_owner.is_some_and(|owner| {
-            owner == tab.page.id() || tab.openers.iter().any(|page| page.id() == owner)
-        }) && let Some(frame) = self.frame.as_deref()
-        {
-            buffers.push(frame);
-        }
-        (!buffers.is_empty()).then(|| {
-            buffers
-                .into_iter()
-                .flat_map(|image| {
-                    (0..image.frame_count())
-                        .filter_map(move |i| image.as_bytes(i).map(|bytes| bytes.len() as u64))
-                })
-                .sum()
-        })
     }
 }
 
@@ -275,17 +249,6 @@ fn percent_label(percent: Option<f32>) -> String {
         Some(value) if value < 10. => crate::language::decimal(format!("{value:.1}%")),
         Some(value) => format!("{value:.0}%"),
     }
-}
-
-fn memory_label(bytes: u64) -> String {
-    let (amount, unit) = match bytes {
-        0 => ("0".to_owned(), "МБ"),
-        1..=99_999 => ("<0.1".to_owned(), "МБ"),
-        100_000..=9_999_999 => (format!("{:.1}", bytes as f64 / 1_000_000.), "МБ"),
-        10_000_000..=999_999_999 => (format!("{:.0}", bytes as f64 / 1_000_000.), "МБ"),
-        _ => (format!("{:.2}", bytes as f64 / 1_000_000_000.), "ГБ"),
-    };
-    format!("{} {}", crate::language::decimal(amount), tr(unit))
 }
 
 fn process_label(count: usize) -> &'static str {

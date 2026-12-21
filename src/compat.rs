@@ -93,7 +93,7 @@ impl Embedded {
         if !allowed(url) || !available() {
             return None;
         }
-        match Self::build(window, url, wakes) {
+        match Self::build(window, Some(url), wakes) {
             Ok(web) => Some(web),
             Err(_) => {
                 diagnostics::record("webview2", format_args!("init_failed=true fallback=servo"));
@@ -101,9 +101,21 @@ impl Embedded {
             }
         }
     }
+
+    pub fn recovery(window: &Window, url: Option<&Url>, wakes: &BrowserWake) -> Option<Self> {
+        debug_assert!(url.is_none_or(allowed));
+        match Self::build(window, url, wakes) {
+            Ok(web) => Some(web),
+            Err(_) => {
+                diagnostics::record("webview2", format_args!("init_failed=true recovery=true"));
+                None
+            }
+        }
+    }
+
     fn build(
         window: &Window,
-        url: &Url,
+        url: Option<&Url>,
         wakes: &BrowserWake,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("no profile")?)
@@ -112,7 +124,7 @@ impl Embedded {
         std::fs::create_dir_all(&dir)?;
         let mut context = WebContext::new(Some(dir));
         let events = Rc::new(Events::default());
-        events.loading.set(true);
+        events.loading.set(url.is_some());
         let update = {
             let events = events.clone();
             let wakes = wakes.clone();
@@ -323,11 +335,15 @@ impl Embedded {
                 &mut token,
             )?;
         }
-        view.load_url(url.as_str())?;
+        if let Some(url) = url {
+            view.load_url(url.as_str())?;
+        }
         diagnostics::record("tab_engine", format_args!("engine=webview2"));
         Ok(Self {
             view,
-            url: url.clone(),
+            url: url
+                .cloned()
+                .unwrap_or_else(|| Url::parse("about:blank").unwrap()),
             events,
             layout: None,
             shown: false,
@@ -356,6 +372,63 @@ impl Embedded {
         self.events.title.borrow_mut().clear();
         self.url = url;
         true
+    }
+
+    // Returns whether the URL changed, or None when no controller event is pending.
+    pub fn sync_location(&mut self) -> Option<bool> {
+        if !self.events.changed.replace(false) {
+            return None;
+        }
+        if let Ok(raw) = self.view.url()
+            && let Ok(url) = Url::parse(&raw)
+            && allowed(&url)
+            && self.url != url
+        {
+            self.url = url;
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    pub fn take_actions(&self) -> Vec<Action> {
+        self.events.actions.take()
+    }
+
+    pub fn take_thumbnail(&self) -> Option<image::RgbaImage> {
+        self.events.thumbnail.take()
+    }
+
+    pub fn thumbnail_requested(&self) -> bool {
+        self.events.need_thumbnail.replace(false)
+    }
+
+    pub fn renderer_memory(&self) -> Option<async_channel::Receiver<u64>> {
+        use windows_core::Interface;
+
+        let web = self.view.webview().cast::<ICoreWebView2_20>().ok()?;
+        let environment = self.view.environment().cast::<ICoreWebView2Environment13>().ok()?;
+        let mut frame_id = 0;
+        // The frame ID is the same identifier returned by the process snapshot.
+        unsafe { web.FrameId(&mut frame_id) }.ok()?;
+        if frame_id == 0 || !allowed(&self.url) || self.loading() {
+            return None;
+        }
+        let revision = self.events.revision.get();
+        let events = self.events.clone();
+        let (send, receive) = async_channel::bounded(1);
+        let callback = webview2_com::GetProcessExtendedInfosCompletedHandler::create(Box::new(
+            move |result, processes| {
+                if result.is_ok()
+                    && events.revision.get() == revision
+                    && let Some(bytes) = processes.and_then(|list| renderer_bytes(&list, frame_id))
+                {
+                    let _ = send.try_send(bytes);
+                }
+                Ok(())
+            },
+        ));
+        unsafe { environment.GetProcessExtendedInfos(&callback) }.ok()?;
+        Some(receive)
     }
     pub fn snapshot(&self, wakes: &BrowserWake) {
         if !self.shown || self.loading() {
@@ -404,7 +477,8 @@ impl Embedded {
             return;
         }
         if self.layout != Some(next) {
-            if self.view.set_bounds(next.rect()).is_err() {
+            if let Err(error) = self.view.set_bounds(next.rect()) {
+                log::warn!("WebView2 viewport could not be resized: {error}");
                 self.hide();
                 return;
             }
@@ -555,18 +629,11 @@ impl Preview {
             let Some(web) = tab.web.as_mut() else {
                 continue;
             };
-            if !web.events.changed.replace(false) {
+            let Some(url_changed) = web.sync_location() else {
                 continue;
-            }
-            let old = web.url.clone();
-            if let Ok(raw) = web.view.url()
-                && let Ok(url) = Url::parse(&raw)
-                && allowed(&url)
-            {
-                web.url = url;
-            }
+            };
             let started = web.events.started.replace(false);
-            if started || web.url != old {
+            if started || url_changed {
                 self.events.bump_document(tab.page.id());
             }
             if started {
@@ -576,17 +643,17 @@ impl Preview {
             if let Some(img) = web.events.icon.take() {
                 tab.favicon = Some(crate::chrome::render_image(img, 32));
             }
-            if let Some(img) = web.events.thumbnail.take() {
+            if let Some(img) = web.take_thumbnail() {
                 if let Some(old) = tab.thumbnail.replace(crate::chrome::render_image(img, 360)) {
                     let _ = window.drop_image(old);
                 }
             }
-            if web.events.need_thumbnail.replace(false) && i == self.active {
+            if web.thumbnail_requested() && i == self.active {
                 web.snapshot(&self.wakes);
             }
-            let queued = web.events.actions.take();
+            let queued = web.take_actions();
             if i == self.active {
-                if web.url != old {
+                if url_changed {
                     self.address_bar
                         .update(cx, |bar, cx| bar.update_url(&web.url, window, cx));
                 }
@@ -692,6 +759,57 @@ impl Embedded {
             self.shown, self.cutout, self.layout
         );
     }
+}
+
+fn renderer_bytes(processes: &ICoreWebView2ProcessExtendedInfoCollection, frame_id: u32) -> Option<u64> {
+    let mut count = 0;
+    let mut total = None;
+    // The snapshot includes shared and non-renderer processes. Only attribute
+    // a renderer whose frames all lead to this tab's main frame.
+    unsafe {
+        processes.Count(&mut count).ok()?;
+        for index in 0..count {
+            let process = processes.GetValueAtIndex(index).ok()?;
+            let frames = process.AssociatedFrameInfos().ok()?.GetIterator().ok()?;
+            let mut current = windows_core::BOOL::default();
+            frames.HasCurrent(&mut current).ok()?;
+            let mut exclusive = current.as_bool();
+            while current.as_bool() {
+                if frames.GetCurrent().ok().and_then(main_frame_id) != Some(frame_id) {
+                    exclusive = false;
+                    break;
+                }
+                frames.MoveNext(&mut current).ok()?;
+            }
+            if exclusive {
+                let mut pid = 0;
+                process.ProcessInfo().ok()?.ProcessId(&mut pid).ok()?;
+                let bytes = crate::resource_usage::working_set_for_pid(u32::try_from(pid).ok()?)?;
+                total = Some(total.unwrap_or(0u64).saturating_add(bytes));
+            }
+        }
+    }
+    total
+}
+
+fn main_frame_id(mut frame: ICoreWebView2FrameInfo) -> Option<u32> {
+    use windows_core::Interface;
+
+    // Bound the walk if the snapshot contains unexpected parent information.
+    for _ in 0..64 {
+        let frame_info = frame.cast::<ICoreWebView2FrameInfo2>().ok()?;
+        unsafe {
+            let mut kind = COREWEBVIEW2_FRAME_KIND_UNKNOWN;
+            frame_info.FrameKind(&mut kind).ok()?;
+            if kind == COREWEBVIEW2_FRAME_KIND_MAIN_FRAME {
+                let mut id = 0;
+                frame_info.FrameId(&mut id).ok()?;
+                return (id != 0).then_some(id);
+            }
+            frame = frame_info.ParentFrameInfo().ok()?;
+        }
+    }
+    None
 }
 
 fn png(stream: &windows::Win32::System::Com::IStream, limit: u32) -> Option<image::RgbaImage> {

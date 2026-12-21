@@ -62,7 +62,7 @@ impl Sampler {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::{Sampler, watch_browser_exit};
+pub(crate) use windows::{Sampler, watch_browser_exit, working_set_for_pid};
 
 #[cfg(windows)]
 mod windows {
@@ -251,6 +251,11 @@ mod windows {
             )
         };
         (ok != 0).then_some(counters.working_set as u64)
+    }
+
+    pub(crate) fn working_set_for_pid(pid: u32) -> Option<u64> {
+        let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        query_working_set(&process)
     }
 
     fn total_physical_memory() -> Option<u64> {

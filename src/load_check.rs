@@ -82,6 +82,38 @@ pub fn run(url: Url) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(windows)]
+fn sample_web(web: &compat::Embedded, i: usize, t: u64) {
+    web.check_layout(i);
+    let _ = web.view.evaluate_script_with_callback(SUMMARY, move |raw| {
+        if let Ok(summary) = serde_json::from_str::<String>(&raw) {
+            eprintln!("t={t} {summary}");
+            eprintln!("sample tab={i} t={t}");
+        }
+    });
+}
+
+#[cfg(windows)]
+pub fn observe_recovery(host: gpui::WindowHandle<recovery::Recovery>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut previous = 0;
+        for t in [3, 8, 15, 23] {
+            gpui::Timer::after(Duration::from_secs(t - previous)).await;
+            previous = t;
+            let _ = cx.update_window(host.into(), |_, window, cx| window.draw(cx).clear());
+            let _ = host.update(cx, |app, window, _| {
+                eprintln!("fallback viewport={:?}", window.viewport_size());
+                for (i, web) in app.webviews().enumerate() {
+                    sample_web(web, i, t);
+                }
+            });
+        }
+        gpui::Timer::after(Duration::from_secs(2)).await;
+        let _ = cx.update(|app| app.quit());
+    })
+    .detach();
+}
+
+#[cfg(windows)]
 pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
     let long = std::env::var_os("LUMO_CHECK_LONG").is_some();
     let history = std::env::var_os("LUMO_CHECK_HISTORY").is_some();
@@ -123,13 +155,7 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
                 );
                 for (i, tab) in app.tabs.iter().enumerate() {
                     if let Some(web) = &tab.web {
-                        web.check_layout(i);
-                        let _ = web.view.evaluate_script_with_callback(SUMMARY, move |raw| {
-                            if let Ok(summary) = serde_json::from_str::<String>(&raw) {
-                                eprintln!("t={t} {summary}");
-                                eprintln!("sample tab={i} t={t}");
-                            }
-                        });
+                        sample_web(web, i, t);
                     } else if i == app.active && !app.page_crashed() {
                         tab.page
                             .evaluate_javascript(SUMMARY.to_owned(), move |result| {

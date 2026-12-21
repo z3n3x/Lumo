@@ -30,6 +30,8 @@ mod load_check;
 mod navigation;
 mod network;
 mod page_text;
+#[cfg(windows)]
+mod recovery;
 #[cfg(target_os = "windows")]
 mod resource_panel;
 #[cfg(any(windows, test))]
@@ -37,6 +39,7 @@ mod resource_usage;
 mod selection_menu;
 mod settings_menu;
 mod tab_events;
+mod tab_hover;
 
 use std::{
     cell::{Cell, RefCell},
@@ -250,14 +253,17 @@ struct Preview {
 impl Preview {
     fn new(
         url: Url,
-        frames: Frames,
+        startup: ServoStartup,
         #[cfg(windows)] prefer_webview2: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (send, recv) = async_channel::bounded(1);
-        let wakes = BrowserWake(send);
-        let servo = build_servo(&wakes);
+        let ServoStartup {
+            frames,
+            servo,
+            wakes,
+            recv,
+        } = startup;
         let diagnostics = std::env::var_os("GPU_BROWSER_DIAGNOSTICS").is_some();
         if diagnostics {
             servo.setup_logging();
@@ -1043,8 +1049,44 @@ enum Frames {
     Gpu(Rc<gpu_surface::IoSurfaceRenderingContext>),
 }
 
+struct ServoStartup {
+    frames: Frames,
+    servo: Servo,
+    wakes: BrowserWake,
+    recv: Receiver<()>,
+}
+
+impl ServoStartup {
+    fn new() -> Result<Self, String> {
+        let frames = Frames::new()?;
+        let (send, recv) = async_channel::bounded(1);
+        let wakes = BrowserWake(send);
+        let servo = build_servo(&wakes);
+        Ok(Self {
+            frames,
+            servo,
+            wakes,
+            recv,
+        })
+    }
+}
+
 impl Frames {
     fn new() -> Result<Self, String> {
+        #[cfg(all(windows, feature = "windows-angle"))]
+        {
+            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+            if executable.parent().is_none_or(|directory| {
+                ["libEGL.dll", "libGLESv2.dll"]
+                    .iter()
+                    .any(|name| !directory.join(name).is_file())
+            }) {
+                return Err(language::translate(
+                    "Для сборки ANGLE нужны libEGL.dll и libGLESv2.dll рядом с Lumo.exe.",
+                )
+                .to_owned());
+            }
+        }
         #[cfg(target_os = "macos")]
         if std::env::var_os("GPU_BROWSER_COPY").is_none() {
             match gpu_surface::IoSurfaceRenderingContext::new(PhysicalSize::new(1, 1)) {
@@ -1427,20 +1469,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !content_process {
         language::init();
     }
-    #[cfg(all(windows, feature = "windows-angle"))]
-    if !content_process {
-        let executable = std::env::current_exe()?;
-        let directory = executable.parent().ok_or("Missing executable directory")?;
-        if ["libEGL.dll", "libGLESv2.dll"]
-            .iter()
-            .any(|name| !directory.join(name).is_file())
-        {
-            diagnostics::startup_failed(language::translate(
-                "Для сборки ANGLE нужны libEGL.dll и libGLESv2.dll рядом с Lumo.exe.",
-            ));
-            return Ok(());
-        }
-    }
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "Could not install the TLS crypto provider")?;
@@ -1467,7 +1495,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return load_check::run(parse_address(&args.next().ok_or("missing URL")?)?);
     }
     #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
-    if matches!(address.as_deref(), Some("--check-browser" | "--check-compat")) {
+    if matches!(
+        address.as_deref(),
+        Some("--check-browser" | "--check-compat" | "--check-fallback")
+    ) {
         let url = parse_address(&args.next().ok_or("missing URL")?)?;
         let more = args.map(|s| parse_address(&s)).collect::<Result<_, _>>()?;
         return run_browser(url, more, address.as_deref(), started);
@@ -1491,6 +1522,8 @@ fn run_browser(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let check = check_mode.is_some();
     #[cfg(windows)]
+    let check_fallback = check_mode == Some("--check-fallback");
+    #[cfg(windows)]
     let prefer_webview2 = match check_mode {
         Some(mode) => mode == "--check-compat",
         None => std::env::var_os("LUMO_WEBVIEW2").is_some(),
@@ -1498,14 +1531,6 @@ fn run_browser(
     Application::new()
         .with_assets(icons::Icons)
         .run(move |cx: &mut App| {
-            let frames = match Frames::new() {
-                Ok(frames) => frames,
-                Err(error) => {
-                    diagnostics::startup_failed(&error);
-                    cx.quit();
-                    return;
-                }
-            };
             let arimo: [&'static [u8]; 4] = [
                 include_bytes!("../assets/arimo/Arimo-Regular.ttf"),
                 include_bytes!("../assets/arimo/Arimo-Bold.ttf"),
@@ -1532,6 +1557,31 @@ fn run_browser(
             })
             .detach();
 
+            #[cfg(windows)]
+            let startup = if check_fallback {
+                Err("diagnostic: forced Servo startup failure".to_owned())
+            } else {
+                // Only catch unwinding during Servo setup, before GPUI creates its view.
+                std::panic::catch_unwind(ServoStartup::new).unwrap_or_else(|_| {
+                    Err(language::translate("Не удалось запустить Servo.").to_owned())
+                })
+            };
+            #[cfg(not(windows))]
+            let startup = ServoStartup::new();
+            let startup = match startup {
+                Ok(startup) => startup,
+                Err(error) => {
+                    #[cfg(windows)]
+                    if compat::available() {
+                        diagnostics::record("servo_startup_failed", format_args!("{error}"));
+                        recovery::open(url, more, check, started, cx);
+                        return;
+                    }
+                    diagnostics::startup_failed(&error);
+                    cx.quit();
+                    return;
+                }
+            };
             let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
             let result = cx.open_window(
                 WindowOptions {
@@ -1551,7 +1601,7 @@ fn run_browser(
                     cx.new(|cx| {
                         let mut preview = Preview::new(
                             if check { home_url() } else { url.clone() },
-                            frames,
+                            startup,
                             #[cfg(windows)]
                             prefer_webview2,
                             window,
