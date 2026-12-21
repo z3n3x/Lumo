@@ -119,6 +119,7 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
     let history = std::env::var_os("LUMO_CHECK_HISTORY").is_some();
     let exercise = std::env::var_os("LUMO_CHECK_TABS").is_some();
     let switch_engine = std::env::var_os("LUMO_CHECK_SWITCH_ENGINE").is_some();
+    let check_tab_memory = std::env::var_os("LUMO_CHECK_TAB_MEMORY").is_some();
     cx.spawn(async move |cx| {
         let mut prev = 0;
         for t in [3, 8, 15, 23, 35, 50, 65, 90, 120, 150] {
@@ -140,6 +141,18 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
                 );
                 let usage = app.resource_usage;
                 let engine = if app.embedded() { "webview2" } else { "servo" };
+                if check_tab_memory
+                    && t == 3
+                    && let Some(measurement) =
+                        app.tab_hover_data(&app.tabs[app.active]).renderer_memory
+                {
+                    cx.spawn(async move |_, _| {
+                        if let Ok(bytes) = measurement.recv().await {
+                            eprintln!("tab_ram engine={engine} bytes={bytes}");
+                        }
+                    })
+                    .detach();
+                }
                 eprintln!(
                     "browser {}",
                     serde_json::json!({

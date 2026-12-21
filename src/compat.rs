@@ -763,9 +763,8 @@ impl Embedded {
 
 fn renderer_bytes(processes: &ICoreWebView2ProcessExtendedInfoCollection, frame_id: u32) -> Option<u64> {
     let mut count = 0;
-    let mut total = None;
     // The snapshot includes shared and non-renderer processes. Only attribute
-    // a renderer whose frames all lead to this tab's main frame.
+    // the main frame's renderer if all its frames belong to this tab.
     unsafe {
         processes.Count(&mut count).ok()?;
         for index in 0..count {
@@ -773,30 +772,33 @@ fn renderer_bytes(processes: &ICoreWebView2ProcessExtendedInfoCollection, frame_
             let frames = process.AssociatedFrameInfos().ok()?.GetIterator().ok()?;
             let mut current = windows_core::BOOL::default();
             frames.HasCurrent(&mut current).ok()?;
-            let mut exclusive = current.as_bool();
+            let mut exclusive = true;
+            let mut contains_main = false;
             while current.as_bool() {
-                if frames.GetCurrent().ok().and_then(main_frame_id) != Some(frame_id) {
-                    exclusive = false;
-                    break;
+                match frames.GetCurrent().ok().and_then(main_frame_id) {
+                    Some((id, is_main)) if id == frame_id => contains_main |= is_main,
+                    _ => {
+                        exclusive = false;
+                        break;
+                    }
                 }
                 frames.MoveNext(&mut current).ok()?;
             }
-            if exclusive {
+            if exclusive && contains_main {
                 let mut pid = 0;
                 process.ProcessInfo().ok()?.ProcessId(&mut pid).ok()?;
-                let bytes = crate::resource_usage::working_set_for_pid(u32::try_from(pid).ok()?)?;
-                total = Some(total.unwrap_or(0u64).saturating_add(bytes));
+                return crate::resource_usage::working_set_for_pid(u32::try_from(pid).ok()?);
             }
         }
     }
-    total
+    None
 }
 
-fn main_frame_id(mut frame: ICoreWebView2FrameInfo) -> Option<u32> {
+fn main_frame_id(mut frame: ICoreWebView2FrameInfo) -> Option<(u32, bool)> {
     use windows_core::Interface;
 
     // Bound the walk if the snapshot contains unexpected parent information.
-    for _ in 0..64 {
+    for depth in 0..64 {
         let frame_info = frame.cast::<ICoreWebView2FrameInfo2>().ok()?;
         unsafe {
             let mut kind = COREWEBVIEW2_FRAME_KIND_UNKNOWN;
@@ -804,7 +806,7 @@ fn main_frame_id(mut frame: ICoreWebView2FrameInfo) -> Option<u32> {
             if kind == COREWEBVIEW2_FRAME_KIND_MAIN_FRAME {
                 let mut id = 0;
                 frame_info.FrameId(&mut id).ok()?;
-                return (id != 0).then_some(id);
+                return (id != 0).then_some((id, depth == 0));
             }
             frame = frame_info.ParentFrameInfo().ok()?;
         }

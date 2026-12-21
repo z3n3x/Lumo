@@ -26,6 +26,8 @@ mod tasks;
 #[macro_use]
 extern crate script_bindings;
 
+#[cfg(windows)]
+pub mod content_process_memory;
 pub(crate) mod conversions;
 mod css;
 mod fetch;

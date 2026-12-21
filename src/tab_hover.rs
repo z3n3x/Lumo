@@ -8,6 +8,8 @@ use gpui::{
     Bounds, Context, ImageSource, ObjectFit, Pixels, RenderImage, Task, WeakEntity, Window, canvas,
     div, img, prelude::*, px,
 };
+#[cfg(windows)]
+use servo::EventLoopWaker;
 
 use crate::{Preview, chrome, language::translate as tr};
 
@@ -103,17 +105,15 @@ impl<T: 'static> Render for TabHover<T> {
                             .map_or_else(|| "—".into(), memory_label)
                     )),
             )
-            .when(self.data.engine == "WebView2", |tooltip| {
-                tooltip.child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .gap_2()
-                        .text_color(chrome::muted())
-                        .child(tr("RAM выделенных процессов"))
-                        .child(self.renderer_bytes.map_or_else(|| "—".into(), memory_label)),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_2()
+                    .text_color(chrome::muted())
+                    .child(tr("RAM основного процесса страницы"))
+                    .child(self.renderer_bytes.map_or_else(|| "—".into(), memory_label)),
+            )
             .child(
                 div()
                     .w_full()
@@ -145,7 +145,7 @@ impl Preview {
         #[cfg(windows)]
         let (engine, renderer_memory) = match &tab.web {
             Some(web) => ("WebView2", web.renderer_memory()),
-            None => ("Servo", None),
+            None => ("Servo", self.servo_page_memory(&tab.page)),
         };
         #[cfg(not(windows))]
         let (engine, renderer_memory) = ("Servo", None);
@@ -156,6 +156,33 @@ impl Preview {
             buffer_bytes: self.tab_buffer_bytes(tab),
             renderer_memory,
         }
+    }
+
+    #[cfg(windows)]
+    fn servo_page_memory(&self, page: &servo::WebView) -> Option<async_channel::Receiver<u64>> {
+        if page.load_status() != servo::LoadStatus::Complete {
+            return None;
+        }
+        let view = page.id();
+        let revision = self.events.document_revision(view);
+        let events = self.events.clone();
+        let (send, receive) = async_channel::bounded(1);
+        page.evaluate_javascript(
+            script::content_process_memory::QUERY_EXCLUSIVE_PID,
+            move |result| {
+                if let Ok(servo::JSValue::Number(pid)) = result
+                    && pid.fract() == 0.
+                    && (1. ..=f64::from(u32::MAX)).contains(&pid)
+                    && pid as u32 != std::process::id()
+                    && events.document_revision(view) == revision
+                    && let Some(bytes) = crate::resource_usage::working_set_for_pid(pid as u32)
+                {
+                    let _ = send.try_send(bytes);
+                }
+            },
+        );
+        self.wakes.wake();
+        Some(receive)
     }
 
     pub(crate) fn tab_buffer_bytes(&self, tab: &chrome::Tab) -> Option<u64> {

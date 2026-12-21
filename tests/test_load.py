@@ -52,7 +52,8 @@ class Handler(BaseHTTPRequestHandler):
 
 @unittest.skipUnless(os.name == "nt" and os.getenv("LUMO_DEBUG_EXE"), "needs a Windows diagnostic build")
 class LoadTest(unittest.TestCase):
-    def check_engine(self, flag, native=False, tabs=False, history=False, observer=False, switch=False):
+    def check_engine(self, flag, native=False, tabs=False, history=False, observer=False,
+                     switch=False, tab_memory=False):
         exe = Path(os.environ["LUMO_DEBUG_EXE"])
         with exe.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as binary:
             self.assertGreaterEqual(binary.find(flag.encode()), 0, "diagnostic flag is missing")
@@ -64,7 +65,8 @@ class LoadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             env = dict(os.environ, LOCALAPPDATA=tmp, APPDATA=tmp, LUMO_NO_STARTUP_DIALOG="1")
             for key in ("LUMO_NATIVE_TCP", "LUMO_SERVO_ONLY", "LUMO_WEBVIEW2", "LUMO_CHECK_LONG",
-                        "LUMO_CHECK_TABS", "LUMO_CHECK_HISTORY", "LUMO_CHECK_SWITCH_ENGINE", "GPU_BROWSER_UI"):
+                        "LUMO_CHECK_TABS", "LUMO_CHECK_HISTORY", "LUMO_CHECK_SWITCH_ENGINE",
+                        "LUMO_CHECK_TAB_MEMORY", "GPU_BROWSER_UI"):
                 env.pop(key, None)
             if history:
                 env["LUMO_CHECK_HISTORY"]="1"
@@ -74,6 +76,8 @@ class LoadTest(unittest.TestCase):
                 env["LUMO_NATIVE_TCP"] = "1"
             if switch:
                 env["LUMO_CHECK_SWITCH_ENGINE"] = "1"
+            if tab_memory:
+                env["LUMO_CHECK_TAB_MEMORY"] = "1"
             url = f"http://127.0.0.1:{server.server_port}/"
             initial = url + "observer" if observer else url
             result = subprocess.run([exe, flag, initial] + ([url + "limit"] if tabs else []), capture_output=True, env=env,
@@ -92,6 +96,11 @@ class LoadTest(unittest.TestCase):
                 self.assertFalse(any(sample["crashed"] for sample in browser), result.stderr)
                 if expected == "servo":
                     self.assertTrue(any(sample["servoFrame"] for sample in browser), result.stderr)
+                if tab_memory:
+                    prefix = f"tab_ram engine={expected} bytes=".encode()
+                    samples = [int(line.removeprefix(prefix)) for line in result.stderr.splitlines()
+                               if line.startswith(prefix)]
+                    self.assertTrue(any(value > 0 for value in samples), result.stderr)
             samples = [json.loads(line.split(b" ", 1)[1]) for line in result.stderr.splitlines()
                        if line.startswith(b"t=") and b" {" in line]
             self.assertTrue(samples)
@@ -135,10 +144,10 @@ class LoadTest(unittest.TestCase):
         self.check_engine("--check-load", observer=True)
 
     def test_compat(self):
-        self.check_engine("--check-compat")
+        self.check_engine("--check-compat", tab_memory=True)
 
     def test_servo_in_browser(self):
-        self.check_engine("--check-browser")
+        self.check_engine("--check-browser", tab_memory=True)
 
     def test_open_servo_page_in_webview2(self):
         self.check_engine("--check-browser", switch=True)

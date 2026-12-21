@@ -72,7 +72,10 @@ fn localized(key: &str, index: usize) -> &str {
         ),
         "Резервный режим WebView2" => ("WebView2 fallback mode", "Modo de respaldo WebView2"),
         "Буферы вкладки" => ("Tab buffers", "Búferes de la pestaña"),
-        "RAM выделенных процессов" => ("Dedicated renderer RAM", "RAM de renderizadores exclusivos"),
+        "RAM основного процесса страницы" => (
+            "Main page process RAM",
+            "RAM del proceso principal de la página",
+        ),
         "Миниатюра пока недоступна" => ("Preview unavailable", "Vista previa no disponible"),
         "Не удалось открыть страницу в WebView2." => (
             "Could not open the page in WebView2.",

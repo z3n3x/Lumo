@@ -4116,6 +4116,9 @@ impl ScriptThread {
     /// argument until a notification is received that the fetch is complete.
     #[servo_tracing::instrument(skip_all)]
     fn pre_page_load(&self, cx: &mut JSContext, mut incomplete: InProgressLoad) {
+        #[cfg(windows)]
+        crate::content_process_memory::loading(incomplete.webview_id());
+
         let origin_from_snapshot = || -> Option<MutableOrigin> {
             match incomplete.load_data.load_origin {
                 LoadOrigin::Script(ref snapshot) => {
@@ -4616,6 +4619,20 @@ impl ScriptThread {
             ));
             return;
         };
+
+        #[cfg(windows)]
+        if script == crate::content_process_memory::QUERY_EXCLUSIVE_PID {
+            let result = crate::content_process_memory::exclusive_pid(webview_id)
+                .map_or(embedder_traits::JSValue::Null, |pid| {
+                    embedder_traits::JSValue::Number(f64::from(pid))
+                });
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, Ok(result)),
+            ));
+            return;
+        }
 
         let global_scope = window.as_global_scope();
         let mut realm = enter_auto_realm(cx, global_scope);
