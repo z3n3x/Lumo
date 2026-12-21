@@ -85,7 +85,7 @@ class LoadTest(unittest.TestCase):
                 self.assertEqual([sample["t"] for sample in browser], [3, 8, 15, 23], result.stderr)
                 expected = "webview2" if flag == "--check-compat" else "servo"
                 engines = [expected] * 4 if not switch else ["servo"] + ["webview2"] * 3
-                self.assertEqual([sample["engine"] for sample in browser], engines)
+                self.assertEqual([sample["engine"] for sample in browser], engines, result.stderr)
                 self.assertFalse(any(sample["crashed"] for sample in browser), result.stderr)
                 if expected == "servo":
                     self.assertTrue(any(sample["servoFrame"] for sample in browser), result.stderr)
@@ -106,7 +106,7 @@ class LoadTest(unittest.TestCase):
                 self.assertIn(b"history t=8 back=true",result.stderr)
                 self.assertIn(b"history t=15 back=false forward=true",result.stderr)
                 self.assertEqual([s["challenge"] for s in samples],[False,True,False,True])
-            self.assertEqual(samples[0]["buttons"], 1)
+            self.assertEqual(samples[0]["buttons"], 1, result.stderr)
             self.assertFalse(samples[0]["challenge"])
             self.assertTrue(samples[-1]["challenge"])
             self.assertTrue(server.cookie_ok)

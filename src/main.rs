@@ -384,6 +384,17 @@ impl Preview {
 
     fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.servo.spin_event_loop();
+        let mut active_navigation_started = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.pending_initial_navigation.is_some()
+                && tab.page.url().is_some()
+                && let Some(url) = tab.pending_initial_navigation.take()
+            {
+                tab.page.load(url);
+                self.wakes.wake();
+                active_navigation_started |= index == self.active;
+            }
+        }
         #[cfg(windows)]
         self.sync_web(window, cx);
         self.invalidate_selection_assistant(cx);
@@ -395,7 +406,7 @@ impl Preview {
         if self.events.crash_changed.replace(false) || load_changed {
             cx.notify();
         }
-        if navigated && !self.embedded() {
+        if navigated && !self.embedded() && !active_navigation_started {
             if let Some(url) = self.page.url() {
                 self.address_bar
                     .update(cx, |bar, cx| bar.update_url(&url, window, cx));
@@ -406,7 +417,7 @@ impl Preview {
             window.set_window_title(&self.tabs[self.active].title());
             cx.notify();
         }
-        if loaded && !self.embedded() {
+        if loaded && !self.embedded() && !active_navigation_started {
             self.run_probe();
             self.capture_thumbnail();
             cx.notify();
@@ -553,6 +564,7 @@ impl Preview {
         window.focus(&self.focus);
         self.page.set_focused(true);
         self.address_bar.update(cx, |bar, cx| bar.set_url(&url, cx));
+        self.tabs[self.active].pending_initial_navigation = None;
         #[cfg(windows)]
         {
             let prefer_webview2 = self.prefer_webview2 || self.embedded();
@@ -568,7 +580,12 @@ impl Preview {
             self.events.bump_document(self.page.id());
         }
         if !self.embedded() {
-            self.page.load(url);
+            // Servo drops LoadUrl while the initial browsing context is pending.
+            if self.page.url().is_some() {
+                self.page.load(url);
+            } else {
+                self.tabs[self.active].pending_initial_navigation = Some(url);
+            }
         }
         self.wakes.wake();
         cx.notify();
@@ -600,6 +617,7 @@ impl Preview {
         self.clear_page_crash();
         self.page.set_focused(false);
         self.page.load(Url::parse("about:blank").unwrap());
+        self.tabs[self.active].pending_initial_navigation = None;
         self.tabs[self.active].web = Some(web);
         self.events.bump_document(self.page.id());
         window.focus(&self.focus);
@@ -675,7 +693,11 @@ impl Preview {
         }
         window.focus(&self.focus);
         self.page.set_focused(true);
-        match self.current_url() {
+        let address = self.tabs[index]
+            .pending_initial_navigation
+            .clone()
+            .or_else(|| self.current_url());
+        match address {
             Some(url) if url.scheme() != "about" => {
                 self.address_bar.update(cx, |bar, cx| bar.set_url(&url, cx))
             }

@@ -68,6 +68,7 @@ pub struct Tab {
     #[cfg(windows)]
     pub web: Option<crate::compat::Embedded>,
     pub page: WebView,
+    pub pending_initial_navigation: Option<url::Url>,
     pub openers: Vec<WebView>,
     pub thumbnail: Option<Arc<RenderImage>>,
     pub favicon: Option<Arc<RenderImage>>,
@@ -77,6 +78,7 @@ impl Tab {
     pub fn new(page: WebView) -> Self {
         Self {
             page,
+            pending_initial_navigation: None,
             #[cfg(windows)]
             web: None,
             openers: Vec::new(),
