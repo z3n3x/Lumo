@@ -25,6 +25,8 @@ mod gpu_surface;
 mod gpu_usage;
 mod icons;
 mod language;
+#[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+mod litert_cpu;
 #[cfg(any(debug_assertions, feature = "diagnostic"))]
 mod load_check;
 mod navigation;
@@ -1493,6 +1495,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(any(debug_assertions, feature = "diagnostic"))]
     if address.as_deref() == Some("--check-load") {
         return load_check::run(parse_address(&args.next().ok_or("missing URL")?)?);
+    }
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+    if address.as_deref() == Some("--check-litert") {
+        let library = args.next().ok_or("missing LiteRT-LM DLL path")?;
+        let model = args.next().ok_or("missing .litertlm model path")?;
+        return litert_cpu::check(std::path::Path::new(&library), std::path::Path::new(&model))
+            .map_err(Into::into);
     }
     #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
     if matches!(
