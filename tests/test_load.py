@@ -33,6 +33,29 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/observer-visible":
             self.server.observer_visible.set()
             html = b"OK"
+        elif self.path == "/focus":
+            html = b"""<!doctype html><meta charset=utf-8><title>Focus fixture</title>
+                <canvas width="48" height="48"></canvas><video muted controls autoplay></video>
+                <script>
+                    const canvas = document.querySelector("canvas");
+                    const ctx = canvas.getContext("2d");
+                    let frame = 0;
+                    setInterval(() => {
+                        ctx.fillStyle = frame++ % 2 ? "red" : "green";
+                        ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    }, 100);
+                    const video = document.querySelector("video");
+                    video.srcObject = canvas.captureStream(10);
+                    video.play();
+                </script>"""
+        elif self.path == "/dynamic":
+            html = b"""<!doctype html><meta charset=utf-8><title>Dynamic fixture</title>
+                <article><h1>Initial headline sentinel</h1></article>
+                <script>
+                    setTimeout(() => {
+                        document.querySelector("h1").textContent = "Fresh headline sentinel";
+                    }, 4500);
+                </script>"""
         elif self.path == "/limit":
             self.server.cookie_ok = "probe=yes" in self.headers.get("Cookie", "")
             html = b"<!doctype html><body>You're requesting a lot!</body>"
@@ -45,6 +68,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html)
 
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        self.server.assistant_requests.append(self.rfile.read(length))
+        payload = json.dumps({"choices": [{"message": {"content": "Fixture answer"}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def log_message(self, *args):
         pass
 
@@ -52,10 +88,12 @@ class Handler(BaseHTTPRequestHandler):
 @unittest.skipUnless(os.name == "nt" and os.getenv("LUMO_DEBUG_EXE"), "needs a Windows diagnostic build")
 class LoadTest(unittest.TestCase):
     def check_engine(self, flag, native=False, tabs=False, history=False, observer=False,
-                     switch=False, tab_memory=False):
+                     switch=False, tab_memory=False, mixed=False, assistant_focus=False,
+                     live_excerpt=False):
         exe = Path(os.environ["LUMO_DEBUG_EXE"])
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Handler))
         server.cookie_ok = False
+        server.assistant_requests = []
         server.observer_visible = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
@@ -63,7 +101,9 @@ class LoadTest(unittest.TestCase):
             env = dict(os.environ, LOCALAPPDATA=tmp, APPDATA=tmp, LUMO_NO_STARTUP_DIALOG="1")
             for key in ("LUMO_NATIVE_TCP", "LUMO_SERVO_ONLY", "LUMO_WEBVIEW2", "LUMO_CHECK_LONG",
                         "LUMO_CHECK_TABS", "LUMO_CHECK_HISTORY", "LUMO_CHECK_SWITCH_ENGINE",
-                        "LUMO_CHECK_TAB_MEMORY", "GPU_BROWSER_UI"):
+                        "LUMO_CHECK_TAB_MEMORY", "LUMO_CHECK_MIXED_TABS",
+                        "LUMO_CHECK_SITE_QUALITY", "LUMO_CHECK_ASSISTANT_FOCUS",
+                        "LUMO_CHECK_ASSISTANT_EXCERPT", "GPU_BROWSER_UI"):
                 env.pop(key, None)
             if history:
                 env["LUMO_CHECK_HISTORY"]="1"
@@ -75,8 +115,21 @@ class LoadTest(unittest.TestCase):
                 env["LUMO_CHECK_SWITCH_ENGINE"] = "1"
             if tab_memory:
                 env["LUMO_CHECK_TAB_MEMORY"] = "1"
+            if mixed:
+                env["LUMO_CHECK_MIXED_TABS"] = "1"
+            if assistant_focus:
+                env["LUMO_CHECK_ASSISTANT_FOCUS"] = "1"
             url = f"http://127.0.0.1:{server.server_port}/"
-            initial = url + "observer" if observer else url
+            if live_excerpt:
+                env["LUMO_CHECK_ASSISTANT_EXCERPT"] = "1"
+                settings = Path(tmp, "FastBrowser", "assistant.json")
+                settings.parent.mkdir()
+                settings.write_text(json.dumps({
+                    "source": "external",
+                    "base_url": url,
+                    "model": "fixture",
+                }), encoding="utf-8")
+            initial = url + ("dynamic" if live_excerpt else "focus" if assistant_focus else "observer" if observer else "")
             result = subprocess.run([exe, flag, initial] + ([url + "limit"] if tabs else []), capture_output=True, env=env,
                                     timeout=50, creationflags=subprocess.CREATE_NO_WINDOW)
             self.assertEqual(result.returncode, 0, result.stderr[-500:])
@@ -88,7 +141,12 @@ class LoadTest(unittest.TestCase):
                            if line.startswith(b"browser ")]
                 self.assertEqual([sample["t"] for sample in browser], [3, 8, 15, 23], result.stderr)
                 expected = "webview2" if flag == "--check-compat" else "servo"
-                engines = [expected] * 4 if not switch else ["servo"] + ["webview2"] * 3
+                if mixed:
+                    engines = ["servo", "webview2", "servo", "webview2"]
+                elif assistant_focus:
+                    engines = ["webview2", "webview2", "webview2", "servo"]
+                else:
+                    engines = [expected] * 4 if not switch else ["servo"] + ["webview2"] * 3
                 self.assertEqual([sample["engine"] for sample in browser], engines, result.stderr)
                 self.assertFalse(any(sample["crashed"] for sample in browser), result.stderr)
                 if expected == "servo":
@@ -101,6 +159,22 @@ class LoadTest(unittest.TestCase):
             samples = [json.loads(line.split(b" ", 1)[1]) for line in result.stderr.splitlines()
                        if line.startswith(b"t=") and b" {" in line]
             self.assertTrue(samples)
+            if live_excerpt:
+                self.assertEqual(len(server.assistant_requests), 1, result.stderr)
+                self.assertIn(b"Fresh headline sentinel", server.assistant_requests[0])
+                self.assertNotIn(b"Initial headline sentinel", server.assistant_requests[0])
+                return
+            if assistant_focus:
+                self.assertIn(b"assistant_keyboard video=true", result.stderr)
+                self.assertIn(b"assistant_keyboard web=true parent=true", result.stderr)
+                self.assertIn(b"assistant_keyboard posted=true", result.stderr)
+                self.assertIn(b"assistant_keyboard typed=true", result.stderr)
+                self.assertIn(b"engine_switch servo_retained=true", result.stderr)
+                return
+            if mixed:
+                self.assertIn(b"mixed_tabs new_tab=true servo=true frame_cleared=true", result.stderr)
+                self.assertIn(b"mixed_tabs home=true new_frame=true", result.stderr)
+                self.assertIn(b"layout tab=0 shown=false", result.stderr)
             if tabs:
                 frames = result.stderr.decode(errors="replace").split("main tabs=")[1:]
                 self.assertEqual(len(frames),4)
@@ -148,6 +222,18 @@ class LoadTest(unittest.TestCase):
 
     def test_open_servo_page_in_webview2(self):
         self.check_engine("--check-browser", switch=True)
+
+    def test_new_servo_tab_after_webview2(self):
+        self.check_engine("--check-browser", mixed=True)
+
+    def test_default_webview2_assistant_keyboard_and_servo(self):
+        self.check_engine("--check-default", assistant_focus=True)
+
+    def test_servo_assistant_reads_updated_document(self):
+        self.check_engine("--check-browser", live_excerpt=True)
+
+    def test_webview2_assistant_reads_updated_document(self):
+        self.check_engine("--check-compat", live_excerpt=True)
 
     def test_webview2_when_servo_startup_fails(self):
         self.check_engine("--check-fallback")

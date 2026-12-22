@@ -1,7 +1,7 @@
 //! WebView2 is a child of the main GPUI window. A tab owns its controller.
 //! COM callbacks only enqueue changes. GPUI drains them outside the callback.
 use crate::{BrowserWake, Preview, diagnostics};
-use gpui::{Bounds, Context, Pixels, Window};
+use gpui::{Bounds, Context, Pixels, Window, px};
 use servo::EventLoopWaker;
 use std::{
     cell::{Cell, RefCell},
@@ -79,13 +79,41 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cutout {
+    edges: (i32, i32, i32, i32),
+    corner_diameter: i32,
+}
+
+impl Cutout {
+    fn region(self) -> windows::Win32::Graphics::Gdi::HRGN {
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn};
+        let (x, y, right, bottom) = self.edges;
+        // All coordinates are relative to the WebView2 child HWND.
+        unsafe {
+            if self.corner_diameter > 0 {
+                CreateRoundRectRgn(
+                    x,
+                    y,
+                    right,
+                    bottom,
+                    self.corner_diameter,
+                    self.corner_diameter,
+                )
+            } else {
+                CreateRectRgn(x, y, right, bottom)
+            }
+        }
+    }
+}
+
 pub struct Embedded {
     pub view: WebView,
     pub url: Url,
     events: Rc<Events>,
     layout: Option<Layout>,
     shown: bool,
-    cutout: Option<(i32, i32, i32, i32)>,
+    cutouts: [Option<Cutout>; 2],
 }
 
 impl Embedded {
@@ -318,15 +346,13 @@ impl Embedded {
                         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
                         args.KeyEventKind(&mut kind)?;
                         args.VirtualKey(&mut key)?;
+                        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                         if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
                             && GetKeyState(VK_CONTROL.0 as i32) < 0
-                            && matches!(key, 9 | 49..=57 | 76 | 84 | 87)
+                            && (matches!(key, 9 | 49..=57 | 76 | 84 | 87) || (key == 74 && shift))
                         {
                             args.SetHandled(true)?;
-                            state
-                                .actions
-                                .borrow_mut()
-                                .push(Action::Key(key, GetKeyState(VK_SHIFT.0 as i32) < 0));
+                            state.actions.borrow_mut().push(Action::Key(key, shift));
                             update();
                         }
                     }
@@ -347,7 +373,7 @@ impl Embedded {
             events,
             layout: None,
             shown: false,
-            cutout: None,
+            cutouts: [None, None],
         })
     }
     pub fn title(&self) -> String {
@@ -406,7 +432,11 @@ impl Embedded {
         use windows_core::Interface;
 
         let web = self.view.webview().cast::<ICoreWebView2_20>().ok()?;
-        let environment = self.view.environment().cast::<ICoreWebView2Environment13>().ok()?;
+        let environment = self
+            .view
+            .environment()
+            .cast::<ICoreWebView2Environment13>()
+            .ok()?;
         let mut frame_id = 0;
         // The frame ID is the same identifier returned by the process snapshot.
         unsafe { web.FrameId(&mut frame_id) }.ok()?;
@@ -469,7 +499,7 @@ impl Embedded {
         scale: f32,
         docked: bool,
         covered: bool,
-        overlay: bool,
+        overlays: [bool; 2],
     ) {
         let next = Layout::new(b, scale, docked);
         if next.w < 1 || next.h < 1 || covered {
@@ -483,24 +513,45 @@ impl Embedded {
                 return;
             }
             self.layout = Some(next);
-            self.clip(None);
-        } else if !overlay && self.cutout.is_some() {
-            self.clip(None);
+            self.clip([None, None]);
+        } else {
+            let mut cutouts = self.cutouts;
+            for (cut, visible) in cutouts.iter_mut().zip(overlays) {
+                if !visible {
+                    *cut = None;
+                }
+            }
+            if cutouts != self.cutouts {
+                self.clip(cutouts);
+            }
         }
         if !self.shown {
             self.shown = self.view.set_visible(true).is_ok();
         }
     }
     pub fn overlay(&mut self, b: Bounds<Pixels>, scale: f32) {
+        self.set_overlay(b, scale, 0, px(0.));
+    }
+
+    pub fn notification_overlay(&mut self, b: Bounds<Pixels>, scale: f32, radius: Pixels) {
+        self.set_overlay(b, scale, 1, radius);
+    }
+
+    fn set_overlay(&mut self, b: Bounds<Pixels>, scale: f32, index: usize, radius: Pixels) {
         if let Some(l) = self.layout {
             let m = Layout::new(b, scale, false);
-            let cut = (m.x - l.x, m.y - l.y, m.x + m.w - l.x, m.y + m.h - l.y);
-            if self.cutout != Some(cut) {
-                self.clip(Some(cut));
+            let cut = Cutout {
+                edges: (m.x - l.x, m.y - l.y, m.x + m.w - l.x, m.y + m.h - l.y),
+                corner_diameter: (2. * f32::from(radius) * scale).round() as i32,
+            };
+            if self.cutouts[index] != Some(cut) {
+                let mut cutouts = self.cutouts;
+                cutouts[index] = Some(cut);
+                self.clip(cutouts);
             }
         }
     }
-    fn clip(&mut self, cut: Option<(i32, i32, i32, i32)>) {
+    fn clip(&mut self, cutouts: [Option<Cutout>; 2]) {
         use windows::Win32::Graphics::Gdi::*;
         let Some(Layout {
             w, h, r, docked, ..
@@ -509,7 +560,7 @@ impl Embedded {
             return;
         };
         // GPUI overlays cannot draw over an HWND. Exclude only the measured
-        // overlay rectangle. Windows takes ownership of a successful region.
+        // overlay region. Windows takes ownership of a successful region.
         unsafe {
             let region = CreateRoundRectRgn(0, -r, w + 1, h + 1, 2 * r, 2 * r);
             if region.is_invalid() {
@@ -524,13 +575,13 @@ impl Embedded {
             if docked {
                 combine(CreateRectRgn(w / 2, 0, w, h), RGN_OR);
             }
-            if let Some((x, y, right, bottom)) = cut {
-                combine(CreateRectRgn(x, y, right, bottom), RGN_DIFF);
+            for cutout in cutouts.into_iter().flatten() {
+                combine(cutout.region(), RGN_DIFF);
             }
             if SetWindowRgn(self.view.hwnd(), Some(region), true) == 0 {
                 let _ = DeleteObject(region.into());
             } else {
-                self.cutout = cut;
+                self.cutouts = cutouts;
             }
         }
     }
@@ -621,8 +672,61 @@ mod tests {
         }
         assert!(allowed(&Url::parse("https://example.org/path").unwrap()));
     }
+
+    #[test]
+    fn notification_cutout_keeps_the_webview_pixels_at_the_card_corners() {
+        use windows::Win32::Graphics::Gdi::{DeleteObject, PtInRegion};
+        let region = Cutout {
+            edges: (20, 20, 220, 80),
+            corner_diameter: 24,
+        }
+        .region();
+        assert!(!region.is_invalid());
+        unsafe {
+            let corner = PtInRegion(region, 20, 20);
+            let inset = PtInRegion(region, 32, 32);
+            let _ = DeleteObject(region.into());
+            assert!(!corner.as_bool());
+            assert!(inset.as_bool());
+        }
+    }
 }
 impl Preview {
+    pub(super) fn focus_browser_controls(&self) {
+        if let Some(web) = self.web() {
+            let _ = web.view.focus_parent();
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "diagnostic"))]
+    pub(super) fn check_keyboard_handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent, IsChild};
+
+        let Some(web) = self.web() else { return };
+        let start = web.view.focus().is_ok();
+        let child = web.view.hwnd().0;
+        // The checks run on the native window's UI thread.
+        let focused = unsafe { GetFocus() }.0;
+        let web_had_focus = start && (focused == child || unsafe { IsChild(child, focused) != 0 });
+        self.toggle_assistant(window, cx);
+        let parent = unsafe { GetParent(child) };
+        let moved = !parent.is_null() && unsafe { GetFocus() }.0 == parent;
+        eprintln!("assistant_keyboard web={web_had_focus} parent={moved}");
+    }
+
+    #[cfg(any(debug_assertions, feature = "diagnostic"))]
+    pub(super) fn post_composer_key(&self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent, PostMessageW, WM_CHAR};
+
+        let Some(web) = self.web() else { return };
+        let parent = unsafe { GetParent(web.view.hwnd().0) };
+        let moved = !parent.is_null() && unsafe { GetFocus() }.0 == parent;
+        let sent = moved && unsafe { PostMessageW(parent, WM_CHAR, b'L' as usize, 1) != 0 };
+        eprintln!("assistant_keyboard posted={sent}");
+    }
+
     pub fn sync_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut actions = Vec::new();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -686,6 +790,7 @@ impl Preview {
                     }
                     self.focus_address(window, cx)
                 }
+                Action::Key(74, true) => self.toggle_assistant(window, cx),
                 Action::Key(84, _) => {
                     if let Some(web) = self.web() {
                         let _ = web.view.focus_parent();
@@ -733,6 +838,7 @@ impl Embedded {
                 if r.is_invalid() {
                     return false;
                 }
+                let cutout_regions = self.cutouts.map(|cut| cut.map(Cutout::region));
                 let ok = GetWindowRgn(self.view.hwnd(), r).0 != 0
                     && [
                         1,
@@ -744,24 +850,35 @@ impl Embedded {
                     .into_iter()
                     .all(|x| {
                         [1, layout.h / 2, layout.h - 10].into_iter().all(|y| {
-                            let excluded = self
-                                .cutout
-                                .is_some_and(|(a, b, c, d)| x >= a && x < c && y >= b && y < d);
+                            let excluded = cutout_regions
+                                .into_iter()
+                                .flatten()
+                                .any(|region| PtInRegion(region, x, y).as_bool());
                             PtInRegion(r, x, y).as_bool() != excluded
                         })
                     });
                 let _ = DeleteObject(r.into());
+                for region in cutout_regions.into_iter().flatten() {
+                    if !region.is_invalid() {
+                        let _ = DeleteObject(region.into());
+                    }
+                }
                 ok
             }
         });
         eprintln!(
             "layout tab={index} shown={} match={matches} intact={intact} clip={:?} expected={:?} actual={actual:?}",
-            self.shown, self.cutout, self.layout
+            self.shown,
+            self.cutouts[0].or(self.cutouts[1]),
+            self.layout
         );
     }
 }
 
-fn renderer_bytes(processes: &ICoreWebView2ProcessExtendedInfoCollection, frame_id: u32) -> Option<u64> {
+fn renderer_bytes(
+    processes: &ICoreWebView2ProcessExtendedInfoCollection,
+    frame_id: u32,
+) -> Option<u64> {
     let mut count = 0;
     // The snapshot includes shared and non-renderer processes. Only attribute
     // the main frame's renderer if all its frames belong to this tab.

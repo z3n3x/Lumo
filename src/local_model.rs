@@ -68,6 +68,7 @@ enum Progress {
     Downloading(u64, u64),
     Verifying,
     Loading,
+    Ready,
 }
 
 #[derive(Clone)]
@@ -125,7 +126,7 @@ impl LocalModel {
                             check_cancel(&job.cancellation)?;
                             engine = Some(loaded);
                         }
-                        *status.lock().unwrap() = Progress::Idle;
+                        *status.lock().unwrap() = Progress::Ready;
                         engine.as_ref().unwrap().answer(
                             &job.prompt,
                             &job.cancellation,
@@ -138,7 +139,9 @@ impl LocalModel {
                         interrupted = streaming.swap(false, Ordering::Relaxed)
                             && matches!(&result, Err(error) if error == tr("Запрос отменён."));
                     }
-                    *status.lock().unwrap() = Progress::Idle;
+                    if engine.is_none() {
+                        *status.lock().unwrap() = Progress::Idle;
+                    }
                     let _ = job.reply.try_send(result);
                 }
                 drop(engine);
@@ -175,7 +178,7 @@ impl LocalModel {
 
     pub fn status(&self) -> String {
         match *self.progress.lock().unwrap() {
-            Progress::Idle => tr("Готовлю ответ…").into(),
+            Progress::Idle | Progress::Ready => tr("Готовлю ответ…").into(),
             Progress::Downloading(bytes, total) => format!(
                 "{} {}%",
                 tr("Скачиваю модель и компоненты…"),
@@ -188,6 +191,10 @@ impl LocalModel {
             Progress::Verifying => tr("Проверяю файлы модели…").into(),
             Progress::Loading => tr("Загружаю модель в память…").into(),
         }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(*self.progress.lock().unwrap(), Progress::Ready)
     }
 }
 

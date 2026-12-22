@@ -6,6 +6,7 @@ use crate::language::translate as tr;
 use std::{
     fs,
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -15,6 +16,7 @@ use gpui::{
 };
 use serde_json::json;
 use servo::{EventLoopWaker, JSValue, WebViewId};
+use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
 use crate::{
@@ -29,6 +31,11 @@ use crate::{
 const PANEL_PAD: f32 = 12.;
 const COMPOSER_HEIGHT: f32 = 42.;
 const PAGE_EXCERPT: &str = include_str!("page_excerpt.js");
+const NOTICE_WIDTH: f32 = 272.;
+const NOTICE_INSET: f32 = 12.;
+const NOTICE_RADIUS: f32 = 12.;
+const NOTICE_LIFETIME: Duration = Duration::from_secs(6);
+const NOTICE_SLIDE: Duration = Duration::from_millis(210);
 
 #[derive(Clone, PartialEq, Eq)]
 struct PageScope {
@@ -40,9 +47,42 @@ struct PageScope {
 struct Turn {
     question: String,
     answer: String,
-    markdown: Vec<Block>,
+    markdown: Rc<[Block]>,
 }
 
+struct ReplyNotice {
+    scope: PageScope,
+    preview: String,
+    token: Rc<()>,
+    presented: Option<Instant>,
+    closing: Option<(Instant, f32)>,
+    animate: bool,
+}
+
+impl ReplyNotice {
+    fn progress(&self, now: Instant) -> f32 {
+        if self.animate {
+            notice_progress(now, self.presented, self.closing)
+        } else {
+            1.
+        }
+    }
+}
+
+fn notice_progress(
+    now: Instant,
+    presented: Option<Instant>,
+    closing: Option<(Instant, f32)>,
+) -> f32 {
+    let slide = |start: Instant| {
+        sidebar_ease((now.duration_since(start).as_secs_f32() / NOTICE_SLIDE.as_secs_f32()).min(1.))
+    };
+    if let Some((start, from)) = closing {
+        from * (1. - slide(start))
+    } else {
+        presented.map_or(0., slide)
+    }
+}
 pub(super) struct Assistant {
     settings: AssistantSettings,
     draft_source: ModelSource,
@@ -53,6 +93,7 @@ pub(super) struct Assistant {
     editing: bool,
     scope: Option<PageScope>,
     turns: Vec<Turn>,
+    notice: Option<ReplyNotice>,
     history_scroll: gpui::ScrollHandle,
     pending: bool,
     generation: u64,
@@ -149,6 +190,11 @@ impl Assistant {
         }
     }
 
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
+    pub(super) fn diagnostic_composer<'a>(&'a self, cx: &'a gpui::App) -> &'a str {
+        self.composer.read(cx).text()
+    }
+
     pub(super) fn new(window: &mut Window, cx: &mut Context<Preview>) -> Self {
         let settings = load_settings();
         let weak = cx.entity().downgrade();
@@ -194,6 +240,7 @@ impl Assistant {
             editing: false,
             scope: None,
             turns: Vec::new(),
+            notice: None,
             history_scroll: gpui::ScrollHandle::new(),
             pending: false,
             generation: 0,
@@ -207,7 +254,16 @@ impl Assistant {
         self.generation = self.generation.wrapping_add(1);
         self.pending = false;
         self.turns.clear();
+        self.notice = None;
         self.error = None;
+    }
+
+    #[cfg(windows)]
+    fn preparing_model(&self) -> bool {
+        self.settings
+            .local
+            .as_ref()
+            .is_some_and(|model| !model.is_ready())
     }
 }
 
@@ -251,6 +307,8 @@ impl Preview {
         self.assistant.motion =
             sidebar_motion_enabled().then(|| (Instant::now(), self.assistant.progress));
         if self.assistant_open {
+            #[cfg(windows)]
+            self.focus_browser_controls();
             self.sync_assistant_page(cx);
             let field = if self.assistant.editing {
                 &self.assistant.endpoint
@@ -259,11 +317,36 @@ impl Preview {
             };
             field.update(cx, |field, cx| field.focus(window, cx));
         } else {
+            #[cfg(windows)]
+            if self.assistant.pending
+                && !self.selection_pending()
+                && self.cancel_model_preparation()
+            {
+                self.assistant.generation = self.assistant.generation.wrapping_add(1);
+                self.assistant.pending = false;
+            }
             window.focus(&self.focus);
             self.page.set_focused(true);
             self.wakes.wake();
         }
         cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn cancel_model_preparation(&mut self) -> bool {
+        if !self.assistant.preparing_model() {
+            return false;
+        }
+        self.assistant_mode.cancel_requests();
+        self.assistant.settings.local = None;
+        true
+    }
+
+    #[cfg(windows)]
+    pub(super) fn cancel_selection_preparation(&mut self) {
+        if self.selection_pending() && !self.assistant.pending {
+            self.cancel_model_preparation();
+        }
     }
 
     fn page_scope(&self) -> Option<PageScope> {
@@ -290,6 +373,219 @@ impl Preview {
         }
     }
 
+    pub(super) fn record_assistant_reply(
+        &mut self,
+        question: String,
+        answer: String,
+        markdown: Rc<[Block]>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_assistant_page(cx);
+        let Some(scope) = self.assistant.scope.clone() else {
+            return;
+        };
+        let preview = reply_preview(&markdown);
+        self.assistant.notice = (!preview.is_empty()).then(|| ReplyNotice {
+            scope,
+            preview,
+            token: Rc::new(()),
+            presented: None,
+            closing: None,
+            animate: sidebar_motion_enabled(),
+        });
+        self.assistant.turns.push(Turn {
+            question,
+            answer,
+            markdown,
+        });
+        self.assistant.history_scroll.scroll_to_bottom();
+        if self.assistant.turns.len() > 6 {
+            self.assistant.turns.remove(0);
+        }
+    }
+
+    fn active_reply_notice(&self) -> Option<&ReplyNotice> {
+        let notice = self.assistant.notice.as_ref()?;
+        (self.assistant_mode.enabled() && self.page_scope().as_ref() == Some(&notice.scope))
+            .then_some(notice)
+    }
+
+    pub(super) fn shows_reply_notice(&self) -> bool {
+        !self.menu.open && self.switcher.is_none() && self.active_reply_notice().is_some()
+    }
+
+    pub(super) fn open_reply_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .active_reply_notice()
+            .is_none_or(|notice| notice.closing.is_some())
+        {
+            return;
+        }
+        self.dismiss_reply_notice(cx);
+        if !self.selection_pending() {
+            self.selection_assistant = None;
+        }
+        if !self.assistant_open {
+            self.toggle_assistant(window, cx);
+        }
+        if self.assistant.editing {
+            self.leave_assistant_settings(window, cx);
+        }
+        self.assistant.history_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn dismiss_reply_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = &mut self.assistant.notice else {
+            return;
+        };
+        if notice.closing.is_some() {
+            return;
+        }
+        if !notice.animate {
+            self.assistant.notice = None;
+            cx.notify();
+            return;
+        }
+        let now = Instant::now();
+        notice.closing = Some((now, notice.progress(now)));
+        let token = notice.token.clone();
+        cx.spawn(async move |entity, cx| {
+            gpui::Timer::after(NOTICE_SLIDE).await;
+            let _ = entity.update(cx, |view, cx| {
+                if view
+                    .assistant
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| Rc::ptr_eq(&notice.token, &token))
+                {
+                    view.assistant.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn reply_notice(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !self.shows_reply_notice() {
+            return None;
+        }
+        let notice = self.assistant.notice.as_mut()?;
+        let now = Instant::now();
+        if notice.presented.is_none() {
+            notice.presented = Some(now);
+            let token = notice.token.clone();
+            #[cfg(windows)]
+            cx.background_executor()
+                .spawn(async { play_reply_sound() })
+                .detach();
+            cx.spawn(async move |entity, cx| {
+                gpui::Timer::after(NOTICE_LIFETIME).await;
+                let _ = entity.update(cx, |view, cx| {
+                    if view
+                        .assistant
+                        .notice
+                        .as_ref()
+                        .is_some_and(|notice| Rc::ptr_eq(&notice.token, &token))
+                    {
+                        view.dismiss_reply_notice(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        let progress = notice.progress(now);
+        if notice.animate && progress < 1. && (notice.closing.is_none() || progress > 0.) {
+            window.request_animation_frame();
+        }
+        let offset = (1. - progress) * (NOTICE_WIDTH + NOTICE_INSET);
+        #[cfg(windows)]
+        let browser = cx.entity();
+        Some(
+            div()
+                .absolute()
+                .top(px(NOTICE_INSET))
+                .right(px(NOTICE_INSET - offset))
+                .w(px(NOTICE_WIDTH))
+                .rounded(px(NOTICE_RADIUS))
+                .border_1()
+                .border_color(crate::chrome::border())
+                .bg(crate::chrome::panel_bg())
+                .shadow_md()
+                .overflow_hidden()
+                .occlude()
+                .map(|card| {
+                    #[cfg(windows)]
+                    let card = card.child(
+                        gpui::canvas(
+                            move |bounds, window, cx| {
+                                browser.update(cx, |view, _| {
+                                    if let Some(web) = view.web_mut() {
+                                        web.notification_overlay(
+                                            bounds,
+                                            window.scale_factor(),
+                                            px(NOTICE_RADIUS),
+                                        );
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                    card
+                })
+                .child(
+                    div()
+                        .id("assistant-reply-notice")
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(NOTICE_RADIUS))
+                        .cursor_pointer()
+                        .hover(|body| body.bg(rgb(0x2b2e2e)))
+                        .child(
+                            div()
+                                .pr(px(30.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(13.))
+                                .child(tr("Ассистент")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(crate::chrome::muted())
+                                .line_clamp(2)
+                                .child(notice.preview.clone()),
+                        )
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.open_reply_notice(window, cx)),
+                        ),
+                )
+                .child(
+                    header_icon("assistant-notice-dismiss", "close", tr("Закрыть"))
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .size(px(24.))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.dismiss_reply_notice(cx);
+                        })),
+                ),
+        )
+    }
+
     pub(super) fn ask_about_page(
         &mut self,
         question: &str,
@@ -313,7 +609,7 @@ impl Preview {
             cx.notify();
             return;
         };
-        if self.is_loading() || self.page_crashed() {
+        if self.page_crashed() {
             self.assistant.error =
                 Some(tr("Дождитесь загрузки страницы или обновите вкладку.").into());
             cx.notify();
@@ -343,13 +639,18 @@ impl Preview {
             scope.url.origin().ascii_serialization()
         };
 
+        // Read the live DOM on each Send. During navigation a controller can
+        // report the destination URL before JavaScript targets that document.
+        let expected_url = json!(scope.url.as_str());
+        let excerpt_script =
+            format!("(() => location.href === {expected_url} ? {PAGE_EXCERPT} : '')()");
         let (send, receive) = async_channel::bounded(1);
         #[cfg(windows)]
         if let Some(web) = self.web() {
             let tx = send.clone();
             let _ = web
                 .view
-                .evaluate_script_with_callback(PAGE_EXCERPT, move |s| {
+                .evaluate_script_with_callback(&excerpt_script, move |s| {
                     let _ = tx.try_send(
                         serde_json::from_str::<String>(&s)
                             .ok()
@@ -361,12 +662,13 @@ impl Preview {
                 });
         }
         if !self.embedded() {
-            self.page.evaluate_javascript(PAGE_EXCERPT, move |result| {
-                let _ = send.try_send(match result {
-                    Ok(JSValue::String(text)) if !text.trim().is_empty() => Ok(text),
-                    _ => Err(tr("Не удалось получить видимый текст этой страницы.").to_owned()),
+            self.page
+                .evaluate_javascript(excerpt_script, move |result| {
+                    let _ = send.try_send(match result {
+                        Ok(JSValue::String(text)) if !text.trim().is_empty() => Ok(text),
+                        _ => Err(tr("Не удалось получить видимый текст этой страницы.").to_owned()),
+                    });
                 });
-            });
         }
         self.wakes.wake();
         self.assistant.pending = true;
@@ -448,16 +750,8 @@ impl Preview {
                                             .composer
                                             .update(cx, |field, cx| field.clear(cx));
                                     }
-                                    let markdown = parse_markdown(&answer);
-                                    view.assistant.turns.push(Turn {
-                                        question,
-                                        answer,
-                                        markdown,
-                                    });
-                                    view.assistant.history_scroll.scroll_to_bottom();
-                                    if view.assistant.turns.len() > 6 {
-                                        view.assistant.turns.remove(0);
-                                    }
+                                    let markdown = parse_markdown(&answer).into();
+                                    view.record_assistant_reply(question, answer, markdown, cx);
                                 }
                                 Err(error) => view.assistant.error = Some(error),
                             }
@@ -470,6 +764,8 @@ impl Preview {
     }
 
     fn open_assistant_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        self.focus_browser_controls();
         let state = &mut self.assistant;
         state.editing = true;
         state.draft_source = state.settings.source;
@@ -492,6 +788,8 @@ impl Preview {
     }
 
     fn leave_assistant_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        self.focus_browser_controls();
         self.assistant.editing = false;
         self.assistant.error = None;
         self.assistant.key.update(cx, |field, cx| field.clear(cx));
@@ -780,7 +1078,14 @@ impl Preview {
             .border_l_1()
             .border_color(crate::chrome::border())
             .child(header)
-            .child(content);
+            .child(content)
+            .map(|panel| {
+                #[cfg(windows)]
+                let panel = panel.capture_any_mouse_down(
+                    cx.listener(|view, _, _, _| view.focus_browser_controls()),
+                );
+                panel
+            });
         div()
             .relative()
             .flex_none()
@@ -806,6 +1111,74 @@ impl Preview {
                     .opacity((state.progress * 4.).min(1.))
                     .child(div().absolute().top_0().left_0().size_full().occlude())
             })
+    }
+}
+
+#[cfg(windows)]
+fn play_reply_sound() {
+    static SOUND: &[u8] = include_bytes!("../assets/assistant-reply.wav");
+    const SND_ASYNC: u32 = 0x0001;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn PlaySoundA(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    // PlaySound reads the embedded PCM asynchronously from static storage.
+    let played = unsafe {
+        PlaySoundA(
+            SOUND.as_ptr(),
+            std::ptr::null_mut(),
+            SND_ASYNC | SND_NODEFAULT | SND_MEMORY,
+        ) != 0
+    };
+    #[cfg(any(debug_assertions, feature = "diagnostic"))]
+    if std::env::var_os("LUMO_CHECK_ASSISTANT_CYCLE").is_some() {
+        eprintln!("assistant_notice_audio started={played}");
+    }
+    if !played {
+        log::debug!("Assistant notification sound could not be played");
+    }
+}
+
+fn reply_preview(blocks: &[Block]) -> String {
+    const LIMIT: usize = 96;
+    let text = blocks
+        .iter()
+        .flat_map(|block| block.text.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some((end, _)) = text.grapheme_indices(true).nth(LIMIT) else {
+        return text;
+    };
+    format!("{}…", text[..end].trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_preview_uses_plain_text_and_preserves_graphemes() {
+        let short = parse_markdown("**Первый** абзац.\n\n[Второй](https://example.test/).");
+        assert_eq!(reply_preview(&short), "Первый абзац. Второй.");
+        let grapheme = "👩‍💻";
+        let long = parse_markdown(&grapheme.repeat(120));
+        assert_eq!(reply_preview(&long), format!("{}…", grapheme.repeat(96)));
+    }
+
+    #[test]
+    fn notice_slides_in_and_retreats_from_its_current_position() {
+        let start = Instant::now();
+        let progress = |now, closing| notice_progress(now, Some(start), closing);
+        let mid = start + NOTICE_SLIDE / 2;
+        assert_eq!(progress(start, None), 0.);
+        assert_eq!(progress(start + NOTICE_SLIDE, None), 1.);
+        let from = progress(mid, None);
+        assert!(from > 0. && from < 1.);
+        let closing = Some((mid, from));
+        assert_eq!(progress(mid, closing), from);
+        assert_eq!(progress(mid + NOTICE_SLIDE, closing), 0.);
     }
 }
 

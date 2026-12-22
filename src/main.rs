@@ -312,6 +312,11 @@ impl Preview {
                     cx.update(|window, cx| weak.update(cx, |preview, cx| preview.pump(window, cx)));
                 match result {
                     Ok(Ok(active)) => animating = active,
+                    // WebView2 can dispatch UI work while its creation is on
+                    // the stack and GPUI is borrowed. Keep the pending pump.
+                    Err(error) if error.is::<std::cell::BorrowMutError>() => {
+                        animating = true;
+                    }
                     _ => break,
                 }
             }
@@ -502,6 +507,13 @@ impl Preview {
         if self.events.frame_ready.replace(false) && !self.embedded() {
             let started = std::time::Instant::now();
             self.page.paint();
+            // Painting drives Servo's refresh driver even while a new
+            // browsing context is coming up. Only expose pixels once its
+            // initial document has been assigned to the active WebView.
+            if self.page.url().is_none() {
+                self.surface.present();
+                return self.page.animating();
+            }
             #[cfg(target_os = "macos")]
             if let Some(gpu) = &self.gpu {
                 self.surface.present();
@@ -568,6 +580,20 @@ impl Preview {
         self.events.tabs.borrow_mut().clear_crash(self.page.id());
     }
 
+    fn clear_servo_frame(&mut self, window: &mut Window) {
+        if let Some(frame) = self.frame.take() {
+            let _ = window.drop_image(frame);
+        }
+        #[cfg(windows)]
+        {
+            self.frame_owner = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.gpu_frame = None;
+        }
+    }
+
     fn open(&mut self, url: Url, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_page_crash();
         diagnostics::record(
@@ -580,7 +606,9 @@ impl Preview {
         self.tabs[self.active].pending_initial_navigation = None;
         #[cfg(windows)]
         {
-            let prefer_webview2 = self.prefer_webview2 || self.embedded();
+            let was_embedded = self.embedded();
+            let prefer_webview2 =
+                !self.tabs[self.active].prefer_servo && (self.prefer_webview2 || was_embedded);
             let reuse = self.web_mut().is_some_and(|w| w.navigate(url.clone()));
             if !reuse {
                 self.tabs[self.active].web = prefer_webview2
@@ -589,6 +617,9 @@ impl Preview {
                 if self.embedded() {
                     self.page.load(Url::parse("about:blank").unwrap());
                 }
+            }
+            if self.embedded() != was_embedded {
+                self.clear_servo_frame(window);
             }
             self.events.bump_document(self.page.id());
         }
@@ -628,15 +659,34 @@ impl Preview {
         self.cancel_composition();
         self.ime = None;
         self.clear_page_crash();
+        self.clear_servo_frame(window);
         self.page.set_focused(false);
         self.page.load(Url::parse("about:blank").unwrap());
         self.tabs[self.active].pending_initial_navigation = None;
+        self.tabs[self.active].prefer_servo = false;
         self.tabs[self.active].web = Some(web);
         self.events.bump_document(self.page.id());
         window.focus(&self.focus);
         self.wakes.wake();
         cx.notify();
         true
+    }
+
+    #[cfg(windows)]
+    fn open_in_servo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut web) = self.tabs[self.active].web.take() else {
+            return;
+        };
+        let _ = web.view.focus_parent();
+        web.hide();
+        let url = web.url.clone();
+        drop(web);
+        self.tabs[self.active].prefer_servo = true;
+        self.control = None;
+        self.selection_assistant = None;
+        self.permission = None;
+        self.clear_servo_frame(window);
+        self.open(url, window, cx);
     }
 
     fn build_page(&self, url: Url) -> WebView {
@@ -686,6 +736,7 @@ impl Preview {
             if let Some(web) = self.web_mut() {
                 web.hide();
             }
+            self.clear_servo_frame(window);
             self.control = None;
             self.selection_assistant = None;
             self.permission = None;
@@ -751,6 +802,7 @@ impl Preview {
     }
 
     fn active_after_close(&mut self, next: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_servo_frame(window);
         self.active = next;
         self.page = self.tabs[next].page.clone();
         self.page.show();
@@ -1190,10 +1242,17 @@ impl Render for Preview {
                         let docked = this.assistant_open;
                         let covered = this.switcher.is_some();
                         let menu = this.menu.open || this.selection_assistant.is_some();
+                        let notice = this.shows_reply_notice();
                         let assistant = this.assistant_mode.enabled();
                         if let Some(web) = this.web_mut() {
                             web.set_assistant(assistant);
-                            web.place(bounds, window.scale_factor(), docked, covered, menu);
+                            web.place(
+                                bounds,
+                                window.scale_factor(),
+                                docked,
+                                covered,
+                                [menu, notice],
+                            );
                             this.bounds = bounds;
                             return;
                         }
@@ -1368,6 +1427,7 @@ impl Render for Preview {
         let assistant = self.animated_assistant(window, cx);
         let overlays = self.overlays(window, cx);
         let selection_assistant = self.selection_assistant_overlay(window, cx);
+        let reply_notice = self.reply_notice(window, cx);
         let switcher = self.switcher.map(|selected| self.switcher(selected, cx));
         div()
             .id("window")
@@ -1415,7 +1475,8 @@ impl Render for Preview {
                             .flex_1()
                             .min_h_0()
                             .child(div().flex_1().min_w_0().h_full().child(page))
-                            .children(assistant),
+                            .children(assistant)
+                            .children(reply_notice),
                     ),
             )
             .children(selection_assistant)
@@ -1516,7 +1577,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(windows, any(debug_assertions, feature = "diagnostic")))]
     if matches!(
         address.as_deref(),
-        Some("--check-browser" | "--check-compat" | "--check-fallback")
+        Some("--check-browser" | "--check-compat" | "--check-fallback" | "--check-default")
     ) {
         let url = parse_address(&args.next().ok_or("missing URL")?)?;
         let more = args.map(|s| parse_address(&s)).collect::<Result<_, _>>()?;
@@ -1544,8 +1605,9 @@ fn run_browser(
     let check_fallback = check_mode == Some("--check-fallback");
     #[cfg(windows)]
     let prefer_webview2 = match check_mode {
-        Some(mode) => mode == "--check-compat",
-        None => std::env::var_os("LUMO_WEBVIEW2").is_some(),
+        Some("--check-compat") => true,
+        Some("--check-default") | None => compat::available(),
+        Some(_) => false,
     };
     Application::new()
         .with_assets(icons::Icons)

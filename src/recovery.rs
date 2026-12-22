@@ -305,7 +305,7 @@ impl Render for Recovery {
                 window.scale_factor(),
                 false,
                 false,
-                false,
+                [false, false],
             );
         }
         let active = self.tabs.get(self.active).map(|tab| &tab.web);

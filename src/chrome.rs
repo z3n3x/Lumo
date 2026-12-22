@@ -67,6 +67,8 @@ pub fn accent() -> Rgba {
 pub struct Tab {
     #[cfg(windows)]
     pub web: Option<crate::compat::Embedded>,
+    #[cfg(windows)]
+    pub prefer_servo: bool,
     pub page: WebView,
     pub pending_initial_navigation: Option<url::Url>,
     pub openers: Vec<WebView>,
@@ -81,6 +83,8 @@ impl Tab {
             pending_initial_navigation: None,
             #[cfg(windows)]
             web: None,
+            #[cfg(windows)]
+            prefer_servo: false,
             openers: Vec::new(),
             thumbnail: None,
             favicon: None,
@@ -343,12 +347,21 @@ impl Preview {
                     .when(active, |el| el.bg(active_bg()))
                     .when(!active, |el| el.hover(|el| el.bg(hover_bg())))
                     .hoverable_tooltip(move |_, cx| {
-                        let data = browser.upgrade().and_then(|entity| {
-                            let browser = entity.read(cx);
-                            browser.tabs.iter().find(|tab| tab.page.id() == page)
-                                .map(|tab| browser.tab_hover_data(tab))
-                        }).unwrap_or_default();
-                        cx.new(|cx| TabHover::new(data, browser.clone(), Preview::place_tab_hover, cx)).into()
+                        let data = browser
+                            .upgrade()
+                            .and_then(|entity| {
+                                let browser = entity.read(cx);
+                                browser
+                                    .tabs
+                                    .iter()
+                                    .find(|tab| tab.page.id() == page)
+                                    .map(|tab| browser.tab_hover_data(tab))
+                            })
+                            .unwrap_or_default();
+                        cx.new(|cx| {
+                            TabHover::new(data, browser.clone(), Preview::place_tab_hover, cx)
+                        })
+                        .into()
                     })
                     .child(tab_icon(tab))
                     .when(!compact, |el| {

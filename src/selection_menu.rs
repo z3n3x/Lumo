@@ -48,7 +48,7 @@ enum Answer {
     Idle,
     Working,
     Error(String),
-    Ready(Vec<Block>),
+    Ready(Rc<[Block]>),
 }
 
 pub(super) fn popup_at(
@@ -281,6 +281,8 @@ impl Preview {
         if !self.assistant_mode.enabled() {
             return;
         }
+        #[cfg(windows)]
+        self.focus_browser_controls();
         let weak = cx.entity().downgrade();
         let question = cx.new(|cx| {
             AddressBar::field(
@@ -323,6 +325,8 @@ impl Preview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(windows)]
+        self.cancel_selection_preparation();
         self.selection_assistant = None;
         window.focus(&self.focus);
         self.page.set_focused(true);
@@ -352,6 +356,7 @@ impl Preview {
             .unwrap_or_default();
         state.status = Answer::Working;
         let (tx, rx) = async_channel::bounded(1);
+        let sent_question = question.clone();
         let thread = std::thread::Builder::new()
             .name("selection-assistant".into())
             .spawn(move || {
@@ -361,7 +366,7 @@ impl Preview {
                     &url,
                     &text,
                     &[],
-                    &question,
+                    &sent_question,
                     Some(cancellation),
                 ));
             });
@@ -381,10 +386,14 @@ impl Preview {
                 if let Some(state) = &mut view.selection_assistant
                     && Rc::ptr_eq(&state.token, &token)
                 {
-                    state.status = match answer {
-                        Ok(text) => Answer::Ready(parse_markdown(&text)),
-                        Err(error) => Answer::Error(error),
-                    };
+                    match answer {
+                        Ok(text) => {
+                            let markdown: Rc<[Block]> = parse_markdown(&text).into();
+                            state.status = Answer::Ready(markdown.clone());
+                            view.record_assistant_reply(question, text, markdown, cx);
+                        }
+                        Err(error) => state.status = Answer::Error(error),
+                    }
                     cx.notify();
                 }
             });

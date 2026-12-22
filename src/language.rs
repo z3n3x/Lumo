@@ -65,6 +65,7 @@ fn localized(key: &str, index: usize) -> &str {
         ),
         "Новая вкладка" => ("New tab", "Nueva pestaña"),
         "Открыть в WebView2" => ("Open in WebView2", "Abrir en WebView2"),
+        "Открыть в Servo" => ("Open in Servo", "Abrir en Servo"),
         "Не удалось запустить Servo." => {
             ("Could not start Servo.", "No se pudo iniciar Servo.")
         }

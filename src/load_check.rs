@@ -128,6 +128,10 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
     let exercise = std::env::var_os("LUMO_CHECK_TABS").is_some();
     let switch_engine = std::env::var_os("LUMO_CHECK_SWITCH_ENGINE").is_some();
     let check_tab_memory = std::env::var_os("LUMO_CHECK_TAB_MEMORY").is_some();
+    let mixed_tabs = std::env::var_os("LUMO_CHECK_MIXED_TABS").is_some();
+    let site_quality = std::env::var_os("LUMO_CHECK_SITE_QUALITY").is_some();
+    let assistant_focus = std::env::var_os("LUMO_CHECK_ASSISTANT_FOCUS").is_some();
+    let live_excerpt = std::env::var_os("LUMO_CHECK_ASSISTANT_EXCERPT").is_some();
     cx.spawn(async move |cx| {
         let mut prev = 0;
         for t in [3, 8, 15, 23, 35, 50, 65, 90, 120, 150] {
@@ -188,6 +192,82 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
                         app.wakes.wake();
                     }
                 }
+                if site_quality && !app.page_crashed() {
+                    let probe = format!("({})({t})", include_str!("site_quality.js"));
+                    if let Some(web) = app.web() {
+                        let _ = web.view.evaluate_script_with_callback(&probe, move |raw| {
+                            if let Ok(result) = serde_json::from_str::<String>(&raw) {
+                                eprintln!("site_quality {result}");
+                            }
+                        });
+                    } else {
+                        app.page.evaluate_javascript(probe, move |result| {
+                            if let Ok(servo::JSValue::String(result)) = result {
+                                eprintln!("site_quality {result}");
+                            }
+                        });
+                        app.wakes.wake();
+                    }
+                }
+                if mixed_tabs {
+                    match t {
+                        3 => {
+                            if !app.open_in_webview2(window, cx) {
+                                eprintln!("mixed_tabs WebView2 unavailable");
+                            }
+                        }
+                        8 => {
+                            app.new_tab(None, window, cx);
+                            eprintln!(
+                                "mixed_tabs new_tab={} servo={} frame_cleared={}",
+                                app.active == 1,
+                                !app.embedded(),
+                                app.frame.is_none()
+                            );
+                        }
+                        15 => {
+                            eprintln!(
+                                "mixed_tabs home={} new_frame={}",
+                                app.current_url() == Some(home_url()),
+                                app.frame.is_some() && app.frame_owner == Some(app.page.id())
+                            );
+                            app.select_tab(0, window, cx);
+                        }
+                        _ => {}
+                    }
+                }
+                if assistant_focus {
+                    match t {
+                        8 => {
+                            if let Some(web) = app.web() {
+                                let _ = web.view.evaluate_script_with_callback(
+                                    "document.querySelector('video').currentTime > 0",
+                                    |result| eprintln!("assistant_keyboard video={result}"),
+                                );
+                            }
+                            app.check_keyboard_handoff(window, cx);
+                        }
+                        15 => {
+                            eprintln!(
+                                "assistant_keyboard typed={}",
+                                app.assistant.diagnostic_composer(cx) == "L"
+                            );
+                            app.toggle_assistant(window, cx);
+                            app.open_in_servo(window, cx);
+                        }
+                        23 => {
+                            if let Some(url) = app.current_url() {
+                                app.open(url, window, cx);
+                                eprintln!("engine_switch servo_retained={}", !app.embedded());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if live_excerpt && t == 8 {
+                    app.toggle_assistant(window, cx);
+                    app.ask_about_page("What is the headline now?", window, cx);
+                }
                 if switch_engine && t == 3 {
                     if !app.open_in_webview2(window, cx) {
                         eprintln!("engine_switch_failed");
@@ -220,6 +300,12 @@ pub fn observe(host: gpui::WindowHandle<Preview>, cx: &mut App) {
                     }
                 }
             });
+            if assistant_focus && t == 8 {
+                // A GPUI text input handler is registered during paint.
+                gpui::Timer::after(Duration::from_millis(250)).await;
+                let _ = cx.update_window(host.into(), |_, window, cx| window.draw(cx).clear());
+                let _ = host.update(cx, |app, _, _| app.post_composer_key());
+            }
         }
         gpui::Timer::after(Duration::from_secs(2)).await;
         let _ = cx.update(|app| app.quit());
@@ -309,7 +395,12 @@ fn observe_assistant_cycle(host: gpui::WindowHandle<Preview>, cx: &mut App) {
         Stopping,
         Disabled,
         Reenabled,
+        Preparing,
+        PreparationCancelled,
         Retry,
+        NoticeTimeout,
+        NoticeClick,
+        NoticeExit,
     }
 
     fn mark(phase: &str) {
@@ -416,15 +507,66 @@ fn observe_assistant_cycle(host: gpui::WindowHandle<Preview>, cx: &mut App) {
                             "What is the capital of France? Reply with only the city's name.",
                             window, cx,
                         );
-                        if app.assistant.worker_probe().is_none() {
-                            return Err("The second question failed to start a new model worker".into());
-                        }
-                        mark("retry");
-                        Stage::Retry
+                        probe = Some(app.assistant.worker_probe().ok_or("Model preparation did not start")?);
+                        Stage::Preparing
                     }
+                    Stage::Preparing if app.assistant.request_status() == language::translate("Проверяю файлы модели…") => {
+                        app.toggle_assistant(window, cx);
+                        if app.assistant_open || app.assistant_pending() || app.assistant.worker_probe().is_some() {
+                            return Err("Closing the sidebar did not cancel model preparation".into());
+                        }
+                        Stage::PreparationCancelled
+                    }
+                    Stage::PreparationCancelled => match probe.as_ref().unwrap().stopped.try_recv() {
+                        Ok(false) => {
+                            if app.shows_reply_notice() || reply.is_some() {
+                                return Err("Cancelled preparation produced a reply notification".into());
+                            }
+                            app.toggle_assistant(window, cx);
+                            app.ask_about_page(
+                                "What is the capital of France? Reply with only the city's name.",
+                                window, cx,
+                            );
+                            mark("retry");
+                            Stage::Retry
+                        }
+                        Err(async_channel::TryRecvError::Empty) => return Ok(false),
+                        _ => return Err("The preparation worker did not cancel cleanly".into()),
+                    },
                     Stage::Retry if reply.is_some() => {
                         if !reply.unwrap().to_lowercase().contains("paris") {
                             return Err("The assistant did not answer the retry correctly".into());
+                        }
+                        app.toggle_assistant(window, cx);
+                        if app.assistant_open || !app.shows_reply_notice() {
+                            return Err("The completed answer is missing its notification".into());
+                        }
+                        Stage::NoticeTimeout
+                    }
+                    Stage::NoticeTimeout if since.elapsed() >= Duration::from_millis(6500) => {
+                        if app.shows_reply_notice() {
+                            return Err("The notification did not close after six seconds".into());
+                        }
+                        app.toggle_assistant(window, cx);
+                        app.ask_about_page("What is the capital of France? Reply with only the city's name.", window, cx);
+                        Stage::NoticeClick
+                    }
+                    Stage::NoticeTimeout if since.elapsed() <= Duration::from_secs(5) && !app.shows_reply_notice() => {
+                        return Err("The notification closed too early".into());
+                    }
+                    Stage::NoticeClick if !app.assistant_pending() && app.shows_reply_notice() => {
+                        app.toggle_assistant(window, cx);
+                        app.open_reply_notice(window, cx);
+                        if !app.assistant_open
+                            || !app.assistant.diagnostic_reply().ok().flatten().is_some_and(|text| text.to_lowercase().contains("paris"))
+                        {
+                            return Err("Opening the notification did not reveal the completed answer".into());
+                        }
+                        Stage::NoticeExit
+                    }
+                    Stage::NoticeExit if since.elapsed() >= Duration::from_millis(500) => {
+                        if app.shows_reply_notice() {
+                            return Err("The notification remained after opening the answer".into());
                         }
                         mark("passed");
                         return Ok(true);

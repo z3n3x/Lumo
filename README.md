@@ -4,7 +4,7 @@
 <h1 align="center">Lumo</h1>
 <p align="center">Browse the web. Ask locally.</p>
 
-Lumo is an experimental desktop browser built with GPUI and Servo, with WebView2 compatibility on Windows. Search from the address bar with DuckDuckGo, or open the assistant to ask Gemma 4 E2B about a page or selected text.
+Lumo is an experimental desktop browser built with GPUI, WebView2 and Servo. Search from the address bar with DuckDuckGo, or open the assistant to ask Gemma 4 E2B about a page or selected text.
 
 **Preview:** Windows x64 is the release target. The standard renderer needs Windows graphics support for Direct3D 11 and WGL interop. Lumo does not yet provide a full browser sandbox. Use it only with sites you trust.
 
@@ -14,7 +14,7 @@ Open **•••** beside the assistant to switch between Русский, Englis
 
 Select text on a page and right-click inside the selection to copy it, ask the local assistant or search DuckDuckGo. Right-click outside the selection for the standard menu. The assistant uses a separate question field for the selected passage. Press **Esc** to dismiss the popup.
 
-On Windows, Servo declines WebGL context creation on NVIDIA WGL driver versions `32.0.16.1062` and `32.0.16.1714`. The earlier version crashed Lumo on a public portal, and the later version reproduced the crash in Lumo's demo. For sites that require WebGL on those drivers, choose **Open in WebView2**.
+On Windows, Servo declines WebGL context creation on NVIDIA WGL driver versions `32.0.16.1062` and `32.0.16.1714`. The earlier version crashed Lumo on a public portal, and the later version reproduced the crash in Lumo's demo. Use WebView2 for sites that require WebGL on those drivers.
 
 ### Build on Windows
 
@@ -30,9 +30,9 @@ Based on GPU Browser. Lumo's source is licensed under [MPL 2.0](LICENSE). [Arimo
 
 ## Windows web tabs
 
-Servo opens HTTP and HTTPS pages by default and renders the built-in pages. On a site that has trouble in Servo, choose **Open in WebView2** from the **•••** menu to reopen the current address in the compatibility engine. WebView2 uses a separate history and cookie store. Each WebView2 tab has its own controller and shares the profile at `%LOCALAPPDATA%\Lumo\WebView2`. New windows requested from WebView2 become tabs. This preview does not support file downloads in WebView2.
+WebView2 (**Chromium**) opens HTTP and HTTPS pages by default. Choose **Open in Servo** from the **•••** menu to switch the current tab to Servo. Further links in that tab stay in Servo until you choose **Open in WebView2**. Servo renders the built-in pages. WebView2 uses a separate history and cookie store, with a shared profile at `%LOCALAPPDATA%\Lumo\WebView2`. New windows requested from WebView2 become tabs. File downloads in WebView2 are unavailable in this preview.
 
-When Servo fails to initialize, Lumo opens a WebView2 fallback window with an address bar, tabs and navigation controls. Set `LUMO_WEBVIEW2=1` before launch to prefer WebView2 for web tabs, or `LUMO_SERVO_ONLY=1` to disable WebView2 for that run. Servo's TCP connector uses pingora-core and keeps Servo's proxy routing, TLS checks and HTTP pooling. Set `LUMO_NATIVE_TCP=1` for the original Servo connector. WebView2 manages its own connections.
+When Servo fails to initialize, Lumo opens a WebView2 fallback window with an address bar, tabs and navigation controls. Set `LUMO_SERVO_ONLY=1` to disable WebView2 for that run. Servo's TCP connector uses pingora-core and keeps Servo's proxy routing, TLS checks and HTTP pooling. Set `LUMO_NATIVE_TCP=1` for the original Servo connector. WebView2 manages its own connections.
 
 ## Servo and WebView2 performance
 
@@ -52,6 +52,8 @@ Medians of five runs per engine and page on Windows 11 (build 26100), Core i5-10
 On Windows x64, new profiles default to **Gemma 4 E2B · CPU**. Open the assistant settings to select **Gemma 4 E2B · GPU** or **OpenAI-compatible provider** for a loopback server such as LM Studio. Existing server settings are preserved.
 
 The first question downloads the 2.48 GB model and LiteRT-LM components, shows progress, and offers cancellation. Lumo verifies the files and caches them under `%LOCALAPPDATA%\FastBrowser\models`. After installation, the model runs offline in Lumo's process. The selected engine stays loaded for subsequent questions. Turning off the assistant or changing its settings releases the engine when the current request stops.
+
+Each question about a page reads the current document when you send it and prioritizes text in view. On Windows, the answer preview slides in at the top right with a notification sound. Click it to open the full answer. It closes automatically after six seconds.
 
 ### Gemma 4 E2B on CPU and GPU
 

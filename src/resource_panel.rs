@@ -52,14 +52,15 @@ impl Preview {
                         })
                     );
                 }
-                if !matches!(
-                    cx.update(|_, cx| weak.update(cx, |view, cx| {
+                match cx.update(|_, cx| {
+                    weak.update(cx, |view, cx| {
                         view.resource_usage = reading;
                         cx.notify();
-                    })),
-                    Ok(Ok(()))
-                ) {
-                    break;
+                    })
+                }) {
+                    Ok(Ok(())) => {}
+                    Err(error) if error.is::<std::cell::BorrowMutError>() => {}
+                    _ => break,
                 }
                 executor.timer(interval).await;
             }

@@ -164,7 +164,14 @@ impl Preview {
             }
         }
         #[cfg(windows)]
-        if self.can_open_in_webview2() {
+        if self.embedded() {
+            menu = menu.child(menu_row("open-in-servo", tr("Открыть в Servo")).on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.menu = SettingsMenu::default();
+                    this.open_in_servo(window, cx);
+                }),
+            ));
+        } else if self.can_open_in_webview2() {
             menu = menu.child(
                 menu_row("open-in-webview2", tr("Открыть в WebView2")).on_click(cx.listener(
                     |this, _, window, cx| {
