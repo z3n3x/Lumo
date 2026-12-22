@@ -3610,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "gpu-browser"
-version = "0.2.0-debug"
+version = "0.1.2"
 dependencies = [
  "async-channel 2.5.0",
  "core-foundation 0.10.0",
